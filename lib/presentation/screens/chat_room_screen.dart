@@ -230,9 +230,14 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       } else {
         _scrollToBottomSmooth();
       }
-    } else if (chatProv.isGenerating && (lastMsgLength - _prevLastMessageLength).abs() > 30) {
+    } else if (chatProv.isGenerating && (lastMsgLength - _prevLastMessageLength).abs() > 80) {
       _prevLastMessageLength = lastMsgLength;
-      _scrollToBottomSmooth();
+      if (_scrollController.hasClients) {
+        final pos = _scrollController.position;
+        if (pos.maxScrollExtent - pos.pixels < 180) {
+          pos.jumpTo(pos.maxScrollExtent);
+        }
+      }
     }
 
     return Scaffold(

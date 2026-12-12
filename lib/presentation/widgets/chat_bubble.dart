@@ -36,6 +36,10 @@ class _ChatBubbleState extends State<ChatBubble> {
   String? _cachedForText;
   String? _cachedForLang;
 
+  String? _cachedRawSource;
+  String? _cachedRawLang;
+  String? _cachedDisplayText;
+
   static final MarkdownStyleSheet _markdownStyleSheet = MarkdownStyleSheet(
     p: GoogleFonts.inter(
       fontSize: 14,
@@ -149,14 +153,23 @@ class _ChatBubbleState extends State<ChatBubble> {
 
   String _getDisplayedText() {
     final lang = _currentLanguage;
-    if (lang == 'default') {
-      return LlmService.formatMathTypography(widget.message.text);
+    final raw = (lang == 'default')
+        ? widget.message.text
+        : ((_translationsCache[lang]?.isNotEmpty ?? false)
+            ? _translationsCache[lang]!
+            : widget.message.text);
+
+    if (_cachedDisplayText != null &&
+        _cachedRawSource == raw &&
+        _cachedRawLang == lang) {
+      return _cachedDisplayText!;
     }
-    final cached = _translationsCache[lang];
-    if (cached != null && cached.isNotEmpty) {
-      return LlmService.formatMathTypography(cached);
-    }
-    return LlmService.formatMathTypography(widget.message.text);
+
+    final formatted = LlmService.formatMathTypography(raw);
+    _cachedRawSource = raw;
+    _cachedRawLang = lang;
+    _cachedDisplayText = formatted;
+    return formatted;
   }
 
   String _getTranslateButtonLabel() {

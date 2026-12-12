@@ -29,12 +29,12 @@ class CodeExecutionResult {
 enum CompilerEngineMode {
   auto,    // Auto-Smart: Cloud Native when online, seamless On-Device when offline
   offline, // 100% On-Device CPU (Zero Internet)
-  cloud,   // Cloud Native Sandbox (Piston SDK)
+  cloud,   // Cloud Native Sandbox (Judge0 CE / Wandbox)
 }
 
 /// Multi-Language Code Runner Service
-/// Supports Python, C, C++, Java, JavaScript, C#, Dart, and Go!
-/// Features high-speed online compilation (Piston API) + 100% on-device offline execution fallback.
+/// Supports 16 languages including Python, C, C++, Java, JavaScript, TypeScript, PHP, SQL, Rust, Kotlin, C#, Dart, Go, Ruby, Bash, and R!
+/// Features Judge0 CE + Wandbox cloud compilation with instant 100% offline on-device interpreters.
 class CodeRunnerService {
   static final CodeRunnerService _instance = CodeRunnerService._internal();
   factory CodeRunnerService() => _instance;
@@ -375,7 +375,7 @@ cat("Standard Deviation: ", round(sd(marks), 2), "\\n")
     },
   };
 
-  /// Executes code using High-Speed Online Compiler or Seamless Offline On-Device Engine
+  /// Executes code using High-Speed Online Compiler (Judge0 CE / Wandbox) or 100% Offline On-Device Engine
   Future<CodeExecutionResult> executeCode({
     required String languageKey,
     required String code,
@@ -386,22 +386,23 @@ cat("Standard Deviation: ", round(sd(marks), 2), "\\n")
     final stopwatch = Stopwatch()..start();
     final needsInput = requiresInput(code, languageKey);
 
-    // If the program requires input, test if further input is needed
+    _OfflineRunResult? offlineProbe;
+    // Check interactive input requirements first & collect prompt markers for clean echoing
     if (needsInput) {
-      final offlineCheck = _runOfflineOnDevice(
+      offlineProbe = _runOfflineOnDevice(
         languageKey: languageKey,
         code: code,
         stdin: stdin,
       );
-      if (offlineCheck.isAwaitingInput) {
+      if (offlineProbe.isAwaitingInput) {
         stopwatch.stop();
         return CodeExecutionResult(
-          output: offlineCheck.output,
-          error: offlineCheck.error,
-          exitCode: offlineCheck.exitCode,
+          output: offlineProbe.output,
+          error: offlineProbe.error,
+          exitCode: offlineProbe.exitCode,
           executionTimeMs: stopwatch.elapsedMilliseconds.clamp(5, 45),
           engine: '⚡ Interactive Compiler (Awaiting Input)',
-          isSuccess: offlineCheck.isSuccess,
+          isSuccess: offlineProbe.isSuccess,
           isAwaitingInput: true,
         );
       }
@@ -409,11 +410,12 @@ cat("Standard Deviation: ", round(sd(marks), 2), "\\n")
 
     // 1. If engineMode is explicitly offline or preferOffline is requested:
     if (engineMode == CompilerEngineMode.offline || preferOffline) {
-      final offlineResult = _runOfflineOnDevice(
-        languageKey: languageKey,
-        code: code,
-        stdin: stdin,
-      );
+      final offlineResult = offlineProbe ??
+          _runOfflineOnDevice(
+            languageKey: languageKey,
+            code: code,
+            stdin: stdin,
+          );
       stopwatch.stop();
       return CodeExecutionResult(
         output: offlineResult.output,
@@ -426,47 +428,101 @@ cat("Standard Deviation: ", round(sd(marks), 2), "\\n")
       );
     }
 
-    // 2. Online Compilation with Wandbox (Real GCC 13.2, Python 3.12, OpenJDK 21, etc.)
-    final compiler = _getWandboxCompiler(languageKey);
-    try {
-      final onlineResult = await _runWandboxOnline(
-        compiler: compiler,
-        code: code,
-        stdin: stdin,
-      ).timeout(const Duration(seconds: 12));
+    // 2. Primary Cloud Sandbox: Judge0 CE (supports all 16 languages reliably)
+    final judge0Id = _getJudge0LanguageId(languageKey);
+    if (judge0Id != null) {
+      try {
+        final j0 = await _runJudge0Online(
+          languageId: judge0Id,
+          languageKey: languageKey,
+          code: code,
+          stdin: stdin,
+        ).timeout(const Duration(seconds: 20));
 
-      stopwatch.stop();
-      if (onlineResult != null) {
-        return CodeExecutionResult(
-          output: onlineResult['output'] ?? '',
-          error: onlineResult['error'],
-          exitCode: onlineResult['exitCode'] ?? 0,
-          executionTimeMs: stopwatch.elapsedMilliseconds,
-          engine: '🌐 Real Native Compiler ($compiler)',
-          isSuccess: (onlineResult['exitCode'] ?? 0) == 0 && (onlineResult['error'] == null || onlineResult['error'] == ''),
-        );
-      }
-    } catch (e) {
-      debugPrint('Online execution notice (switching to offline engine): $e');
-      if (engineMode == CompilerEngineMode.cloud) {
-        stopwatch.stop();
-        return CodeExecutionResult(
-          output: 'Cloud compilation error: Could not reach remote compiler.\\nPlease ensure internet connection is active or switch to ⚡ Offline Engine mode.',
-          error: e.toString(),
-          exitCode: 1,
-          executionTimeMs: stopwatch.elapsedMilliseconds,
-          engine: 'Remote Compiler (Network Error)',
-          isSuccess: false,
-        );
+        if (j0 != null) {
+          stopwatch.stop();
+          var finalOut = (j0['output'] ?? '').toString();
+          final err = j0['error'] as String?;
+          final exitCode = (j0['exitCode'] as int?) ?? 0;
+          final bool ok = exitCode == 0 && (err == null || err.isEmpty);
+          if (ok &&
+              needsInput &&
+              stdin.trim().isNotEmpty &&
+              offlineProbe != null &&
+              offlineProbe.promptEchoes.isNotEmpty) {
+            finalOut = _interleavePromptEchoes(finalOut, offlineProbe.promptEchoes);
+          }
+          final label = (supportedLanguages[languageKey]?['name'] ?? languageKey).toString();
+          return CodeExecutionResult(
+            output: finalOut,
+            error: err,
+            exitCode: exitCode,
+            executionTimeMs: stopwatch.elapsedMilliseconds,
+            engine: '🌐 Real Native Compiler ($label Cloud)',
+            isSuccess: ok,
+          );
+        }
+      } catch (e) {
+        debugPrint('Judge0 notice (trying secondary compiler): $e');
       }
     }
 
-    // 3. Fallback to Offline Engine if network unavailable (Auto mode)
-    final offlineResult = _runOfflineOnDevice(
-      languageKey: languageKey,
-      code: code,
-      stdin: stdin,
-    );
+    // 3. Secondary Cloud Sandbox: Wandbox (only for languages Wandbox supports)
+    final compiler = _getWandboxCompiler(languageKey);
+    if (compiler != null) {
+      try {
+        final onlineResult = await _runWandboxOnline(
+          compiler: compiler,
+          code: code,
+          stdin: stdin,
+        ).timeout(const Duration(seconds: 12));
+
+        if (onlineResult != null) {
+          stopwatch.stop();
+          var finalOut = (onlineResult['output'] ?? '').toString();
+          final err = onlineResult['error'] as String?;
+          final exitCode = (onlineResult['exitCode'] as int?) ?? 0;
+          final bool ok = exitCode == 0 && (err == null || err.isEmpty);
+          if (ok &&
+              needsInput &&
+              stdin.trim().isNotEmpty &&
+              offlineProbe != null &&
+              offlineProbe.promptEchoes.isNotEmpty) {
+            finalOut = _interleavePromptEchoes(finalOut, offlineProbe.promptEchoes);
+          }
+          return CodeExecutionResult(
+            output: finalOut,
+            error: err,
+            exitCode: exitCode,
+            executionTimeMs: stopwatch.elapsedMilliseconds,
+            engine: '🌐 Real Native Compiler ($compiler)',
+            isSuccess: ok,
+          );
+        }
+      } catch (e) {
+        debugPrint('Wandbox notice (switching to offline engine): $e');
+      }
+    }
+
+    if (engineMode == CompilerEngineMode.cloud) {
+      stopwatch.stop();
+      return CodeExecutionResult(
+        output: 'Cloud compilation error: Could not reach remote compiler.\nPlease check your internet connection or switch to ⚡ Offline Engine mode.',
+        error: 'Cloud compiler unavailable',
+        exitCode: 1,
+        executionTimeMs: stopwatch.elapsedMilliseconds,
+        engine: 'Remote Compiler (Network Error)',
+        isSuccess: false,
+      );
+    }
+
+    // 4. Fallback to 100% On-Device Offline Engine (Auto mode)
+    final offlineResult = offlineProbe ??
+        _runOfflineOnDevice(
+          languageKey: languageKey,
+          code: code,
+          stdin: stdin,
+        );
 
     stopwatch.stop();
     return CodeExecutionResult(
@@ -480,8 +536,131 @@ cat("Standard Deviation: ", round(sd(marks), 2), "\\n")
     );
   }
 
-  /// Maps language keys to Wandbox compilers
-  static String _getWandboxCompiler(String langKey) {
+  /// Inserts echoed user stdin values cleanly right after matching interactive
+  /// input prompts in raw non-TTY stdout so terminal prompts appear on separate lines.
+  static String _interleavePromptEchoes(
+    String rawOutput,
+    List<MapEntry<String, String>> echoes,
+  ) {
+    if (rawOutput.isEmpty || echoes.isEmpty) return rawOutput;
+    var result = rawOutput;
+    int searchFrom = 0;
+    for (final entry in echoes) {
+      final promptPrefix = entry.key;
+      final consumedVal = entry.value.trim();
+      if (consumedVal.isEmpty) continue;
+      if (promptPrefix.isNotEmpty) {
+        final foundAt = result.indexOf(promptPrefix, searchFrom);
+        if (foundAt == -1) continue;
+        final insertAt = foundAt + promptPrefix.length;
+        final insertStr = promptPrefix.endsWith('\n') ? '$consumedVal\n' : '$consumedVal\n';
+        result = '${result.substring(0, insertAt)}$insertStr${result.substring(insertAt)}';
+        searchFrom = insertAt + insertStr.length;
+      }
+    }
+    return result;
+  }
+
+  /// Maps all 16 supported language keys to verified Judge0 CE language IDs
+  static int? _getJudge0LanguageId(String langKey) {
+    switch (langKey) {
+      case 'python': return 109;
+      case 'c': return 103;
+      case 'cpp': return 105;
+      case 'java': return 91;
+      case 'javascript': return 97;
+      case 'php': return 98;
+      case 'sql': return 82;
+      case 'typescript': return 101;
+      case 'rust': return 108;
+      case 'kotlin': return 111;
+      case 'csharp': return 51;
+      case 'dart': return 90;
+      case 'go': return 107;
+      case 'ruby': return 72;
+      case 'bash': return 46;
+      case 'r': return 99;
+      default: return null;
+    }
+  }
+
+  /// Executes code via Judge0 CE (Real GCC 14, G++ 14, JDK 17, Kotlin 2.1, Dart, Python 3.13, etc.)
+  Future<Map<String, dynamic>?> _runJudge0Online({
+    required int languageId,
+    required String languageKey,
+    required String code,
+    required String stdin,
+  }) async {
+    final uri = Uri.parse('https://ce.judge0.com/submissions?base64_encoded=false&wait=true');
+    final formattedStdin = stdin.isNotEmpty ? (stdin.endsWith('\n') ? stdin : '$stdin\n') : '';
+    final payload = {
+      'language_id': languageId,
+      'source_code': code,
+      'stdin': formattedStdin,
+    };
+
+    final response = await http.post(
+      uri,
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode(payload),
+    );
+
+    if (response.statusCode == 200 || response.statusCode == 201) {
+      var data = jsonDecode(response.body) as Map<String, dynamic>;
+      final token = data['token']?.toString();
+      var statusId = ((data['status'] as Map<String, dynamic>?)?['id'] as int?) ?? 0;
+
+      // Brief poll if Judge0 still queued/processing despite wait=true
+      if ((statusId == 1 || statusId == 2) && token != null) {
+        for (int attempt = 0; attempt < 4; attempt++) {
+          await Future.delayed(const Duration(milliseconds: 650));
+          final pollResp = await http.get(
+            Uri.parse('https://ce.judge0.com/submissions/$token?base64_encoded=false'),
+          );
+          if (pollResp.statusCode == 200) {
+            data = jsonDecode(pollResp.body) as Map<String, dynamic>;
+            statusId = ((data['status'] as Map<String, dynamic>?)?['id'] as int?) ?? 0;
+            if (statusId != 1 && statusId != 2) break;
+          }
+        }
+      }
+
+      final stdoutStr = (data['stdout'] ?? '').toString();
+      final stderrStr = (data['stderr'] ?? '').toString();
+      final compileOut = (data['compile_output'] ?? '').toString();
+      final messageStr = (data['message'] ?? '').toString();
+      final statusDesc = ((data['status'] as Map<String, dynamic>?)?['description'] ?? '').toString();
+
+      // statusId == 3 means Accepted (success). Ignore benign compiler info in stderr (e.g. Kotlin/Dart).
+      if (statusId == 3) {
+        final out = stdoutStr.isNotEmpty
+            ? stdoutStr.trimRight()
+            : (compileOut.isNotEmpty ? compileOut.trimRight() : 'Program executed successfully with no output.');
+        return {
+          'output': out,
+          'error': null,
+          'exitCode': 0,
+        };
+      }
+
+      final errDetail = compileOut.trim().isNotEmpty
+          ? compileOut.trimRight()
+          : (stderrStr.trim().isNotEmpty
+              ? stderrStr.trimRight()
+              : (messageStr.trim().isNotEmpty ? messageStr.trimRight() : statusDesc));
+      final combinedOut = stdoutStr.trim().isNotEmpty ? stdoutStr.trimRight() : errDetail;
+
+      return {
+        'output': combinedOut,
+        'error': errDetail.isNotEmpty ? errDetail : 'Execution failed ($statusDesc)',
+        'exitCode': 1,
+      };
+    }
+    return null;
+  }
+
+  /// Maps language keys to Wandbox compilers (returns null if unsupported)
+  static String? _getWandboxCompiler(String langKey) {
     switch (langKey) {
       case 'c': return 'gcc-13.2.0-c';
       case 'cpp': return 'gcc-13.2.0';
@@ -497,7 +676,7 @@ cat("Standard Deviation: ", round(sd(marks), 2), "\\n")
       case 'php': return 'php-8.3.2';
       case 'r': return 'r-4.3.2';
       case 'sql': return 'sqlite-3.45.1';
-      default: return 'gcc-13.2.0-c';
+      default: return null;
     }
   }
 
@@ -518,12 +697,22 @@ cat("Standard Deviation: ", round(sd(marks), 2), "\\n")
         return RegExp(r'\b(prompt|readline)\b').hasMatch(code);
       case 'ruby':
         return RegExp(r'\b(gets|readline)\b').hasMatch(code);
+      case 'go':
+        return RegExp(r'\bfmt\.(Scan|Scanln|Scanf)\b').hasMatch(code);
+      case 'kotlin':
+        return RegExp(r'\b(readLine|readln|Scanner)\b').hasMatch(code);
+      case 'rust':
+        return RegExp(r'\bread_line\b').hasMatch(code);
+      case 'bash':
+        return RegExp(r'^\s*read\b', multiLine: true).hasMatch(code);
+      case 'php':
+        return RegExp(r'\b(fgets|readline)\b').hasMatch(code);
       default:
-        return RegExp(r'\b(scanf|cin|input|Scanner|readLine|gets)\b').hasMatch(code);
+        return RegExp(r'\b(scanf|cin|input|Scanner|readLine|readln|gets)\b').hasMatch(code);
     }
   }
 
-  /// Wandbox Public API execution (Real Native GCC / Clang / Python / OpenJDK)
+  /// Wandbox Public API execution (Secondary Native Fallback)
   Future<Map<String, dynamic>?> _runWandboxOnline({
     required String compiler,
     required String code,
@@ -566,14 +755,14 @@ cat("Standard Deviation: ", round(sd(marks), 2), "\\n")
 
   /// On-Device Offline Real Execution & Interpreter Engine
   /// Executes student programs locally on device when offline
-  CodeExecutionResult _runOfflineOnDevice({
+  _OfflineRunResult _runOfflineOnDevice({
     required String languageKey,
     required String code,
     required String stdin,
   }) {
     final outputBuffer = StringBuffer();
     final errorBuffer = StringBuffer();
-    final stdinReader = _StdinReader(stdin);
+    final stdinReader = _StdinReader(stdin, outputBuffer: outputBuffer);
 
     try {
       if (languageKey == 'javascript' || languageKey == 'typescript') {
@@ -597,57 +786,81 @@ cat("Standard Deviation: ", round(sd(marks), 2), "\\n")
         _CInterpreter(languageKey, stdinReader).run(code, outputBuffer, errorBuffer);
       }
 
-      final out = outputBuffer.toString().trimRight();
+      var rawOut = outputBuffer.toString();
+      if (stdinReader.promptEchoes.isNotEmpty && stdinReader.hasProvidedInput) {
+        rawOut = _interleavePromptEchoes(rawOut, stdinReader.promptEchoes);
+      }
+      final out = rawOut.trimRight();
       final err = errorBuffer.toString().trimRight();
 
       // If program asked for input and stdin was empty, pause and prompt user like a real compiler!
       if (stdinReader.needsInput && !stdinReader.hasProvidedInput) {
-        final promptText = outputBuffer.toString();
-        return CodeExecutionResult(
+        final promptText = out;
+        return _OfflineRunResult(
           output: promptText.isNotEmpty
               ? '$promptText\n[Program awaiting input ↵]\nEnter input in the terminal bar below and click Send ↵ to proceed.'
               : '[Program awaiting input ↵]\nEnter input in the terminal bar below and click Send ↵ to proceed.',
           error: null,
           exitCode: 0,
-          executionTimeMs: 10,
-          engine: '⚡ Interactive On-Device Engine',
           isSuccess: true,
           isAwaitingInput: true,
+          promptEchoes: stdinReader.promptEchoes,
         );
       }
 
-      return CodeExecutionResult(
+      return _OfflineRunResult(
         output: out.isNotEmpty ? out : (err.isNotEmpty ? err : 'Program executed successfully with no output.'),
         error: err.isNotEmpty ? err : null,
         exitCode: err.isNotEmpty ? 1 : 0,
-        executionTimeMs: 18,
-        engine: 'On-Device Engine (100% Offline)',
         isSuccess: err.isEmpty,
+        promptEchoes: stdinReader.promptEchoes,
       );
     } on _AwaitingInputException {
-      final promptText = outputBuffer.toString();
-      return CodeExecutionResult(
-        output: promptText.isNotEmpty
-            ? '$promptText\n[Program awaiting input ↵]\nEnter input in the terminal bar below and click Send ↵ to proceed.'
+      var promptText = outputBuffer.toString();
+      if (stdinReader.promptEchoes.isNotEmpty) {
+        promptText = _interleavePromptEchoes(promptText, stdinReader.promptEchoes);
+      }
+      if (stdinReader.partialInteractiveTokens.isNotEmpty) {
+        promptText = '$promptText${stdinReader.partialInteractiveTokens.join(' ')} ';
+      }
+      final cleanPrompt = promptText.trimRight();
+      return _OfflineRunResult(
+        output: cleanPrompt.isNotEmpty
+            ? '$cleanPrompt\n[Program awaiting input ↵]\nEnter input in the terminal bar below and click Send ↵ to proceed.'
             : '[Program awaiting input ↵]\nEnter input in the terminal bar below and click Send ↵ to proceed.',
         error: null,
         exitCode: 0,
-        executionTimeMs: 10,
-        engine: '⚡ Interactive On-Device Engine',
         isSuccess: true,
         isAwaitingInput: true,
+        promptEchoes: stdinReader.promptEchoes,
       );
     } catch (e) {
-      return CodeExecutionResult(
+      return _OfflineRunResult(
         output: outputBuffer.toString().trimRight(),
         error: 'Execution Error: $e',
         exitCode: 1,
-        executionTimeMs: 15,
-        engine: 'On-Device Engine (100% Offline)',
         isSuccess: false,
       );
     }
   }
+}
+
+class _OfflineRunResult {
+  final String output;
+  final String? error;
+  final int exitCode;
+  final bool isSuccess;
+  final bool isAwaitingInput;
+  final List<MapEntry<String, String>> promptEchoes;
+
+  _OfflineRunResult({
+    required this.output,
+    this.error,
+    required this.exitCode,
+    required this.isSuccess,
+    this.isAwaitingInput = false,
+    this.promptEchoes = const [],
+  });
 }
 
 // ============================================================================
@@ -664,11 +877,16 @@ class _StdinReader {
   final List<String> _lines;
   final List<String> _tokens;
   final bool hasProvidedInput;
+  final StringBuffer? outputBuffer;
   bool needsInput = false;
   int _lineIndex = 0;
   int _tokenIndex = 0;
+  int _lastOutOffset = 0;
+  String _currentPromptSnippet = '';
+  final List<String> partialInteractiveTokens = [];
+  final List<MapEntry<String, String>> promptEchoes = [];
 
-  _StdinReader(String rawStdin)
+  _StdinReader(String rawStdin, {this.outputBuffer})
       : hasProvidedInput = rawStdin.trim().isNotEmpty,
         _lines = rawStdin.trim().isEmpty ? [] : rawStdin.split(RegExp(r'\r?\n')),
         _tokens = rawStdin.trim().isEmpty
@@ -681,12 +899,35 @@ class _StdinReader {
   bool get hasTokens => _tokenIndex < _tokens.length;
   bool get hasLines => _lineIndex < _lines.length;
 
+  void beginPromptGroup() {
+    partialInteractiveTokens.clear();
+    if (outputBuffer != null) {
+      final full = outputBuffer!.toString();
+      if (_lastOutOffset <= full.length) {
+        _currentPromptSnippet = full.substring(_lastOutOffset);
+        _lastOutOffset = full.length;
+      } else {
+        _currentPromptSnippet = '';
+      }
+    }
+  }
+
+  void endPromptGroup() {
+    if (partialInteractiveTokens.isNotEmpty) {
+      promptEchoes.add(MapEntry(_currentPromptSnippet, partialInteractiveTokens.join(' ')));
+      partialInteractiveTokens.clear();
+    }
+    if (outputBuffer != null) {
+      _lastOutOffset = outputBuffer!.length;
+    }
+  }
+
   /// Reads next whitespace-delimited token from stdin, or flags input requirement
   String readToken([String fallback = '10']) {
     if (_tokenIndex < _tokens.length) {
-      return _tokens[_tokenIndex++];
-    } else if (_lineIndex < _lines.length) {
-      return _lines[_lineIndex++];
+      final tok = _tokens[_tokenIndex++];
+      partialInteractiveTokens.add(tok);
+      return tok;
     }
     needsInput = true;
     throw _AwaitingInputException();
@@ -708,9 +949,13 @@ class _StdinReader {
   String readLine([String fallback = 'Student']) {
     if (_lineIndex < _lines.length) {
       final line = _lines[_lineIndex++];
+      final prevLen = outputBuffer?.length ?? 0;
+      if (outputBuffer != null && _lastOutOffset <= prevLen) {
+        final snippet = outputBuffer!.toString().substring(_lastOutOffset);
+        _lastOutOffset = prevLen;
+        promptEchoes.add(MapEntry(snippet, line));
+      }
       return line.isNotEmpty ? line : fallback;
-    } else if (_tokenIndex < _tokens.length) {
-      return _tokens[_tokenIndex++];
     }
     needsInput = true;
     throw _AwaitingInputException();
@@ -827,8 +1072,11 @@ class _ExprEval {
           final sep = _findTopLevelOp(item, ['=>']) != -1 ? '=>' : ':';
           final sepIdx = _findTopLevelOp(item, [sep]);
           if (sepIdx != -1) {
-            final keyRaw = eval(item.substring(0, sepIdx).trim(), scope, functions: functions);
-            final keyStr = keyRaw?.toString() ?? item.substring(0, sepIdx).trim().replaceAll('"', '').replaceAll("'", "");
+            final rawKeyStr = item.substring(0, sepIdx).trim();
+            final keyStr = (rawKeyStr.startsWith('"') || rawKeyStr.startsWith("'"))
+                ? (eval(rawKeyStr, scope, functions: functions)?.toString() ??
+                    rawKeyStr.replaceAll('"', '').replaceAll("'", ''))
+                : rawKeyStr;
             final val = eval(item.substring(sepIdx + sep.length).trim(), scope, functions: functions);
             map[keyStr] = val;
           }
@@ -855,6 +1103,13 @@ class _ExprEval {
 
       if (functions != null && functions.containsKey(fname)) {
         return functions[fname]!.execute(fargs, scope, functions);
+      }
+      final dynamic cInvoker = scope['__c_call__'];
+      if (cInvoker is Function) {
+        final dynamic cRes = cInvoker(fname, fargs);
+        if (cRes is! _MissingFuncSentinel) {
+          return cRes;
+        }
       }
 
       switch (fname) {
@@ -1005,32 +1260,65 @@ class _ExprEval {
       }
     }
 
-    // Array / String / Map index access: arr[idx], $s["name"], etc.
-    final arrIndexMatch = RegExp(r'^([a-zA-Z_\$][\w\$]*)\[([^\]]+)\]$').firstMatch(expr);
-    if (arrIndexMatch != null) {
-      final varName = arrIndexMatch.group(1)!;
-      final rawKey = arrIndexMatch.group(2)!.trim();
-      final obj = _getScopeValue(varName, scope);
-      final key = eval(rawKey, scope, functions: functions);
-
-      if (obj is List && key is num) {
-        final intKey = key.toInt();
-        if (intKey >= 0 && intKey < obj.length) {
-          return obj[intKey];
-        } else if (intKey < 0 && (obj.length + intKey) >= 0) {
-          return obj[obj.length + intKey];
+    // General / chained index access: arr[idx], s[j].std[0], matrix[i][j], $s["name"]
+    if (expr.endsWith(']') && !expr.startsWith('[')) {
+      int bracketDepth = 0;
+      int openIdx = -1;
+      bool inQuotes = false;
+      String qChar = '';
+      for (int i = expr.length - 1; i >= 0; i--) {
+        final ch = expr[i];
+        if ((ch == '"' || ch == "'") && (i == 0 || expr[i - 1] != r'\')) {
+          if (!inQuotes) {
+            inQuotes = true;
+            qChar = ch;
+          } else if (qChar == ch) {
+            inQuotes = false;
+          }
+        }
+        if (!inQuotes) {
+          if (ch == ']') {
+            bracketDepth++;
+          } else if (ch == '[') {
+            bracketDepth--;
+            if (bracketDepth == 0) {
+              openIdx = i;
+              break;
+            }
+          }
         }
       }
-      if (obj is Map) {
-        final keyStr = key?.toString() ?? rawKey.replaceAll('"', '').replaceAll("'", "");
-        return obj[keyStr] ?? obj[key];
-      }
-      if (obj is String && key is num) {
-        final intKey = key.toInt();
-        if (intKey >= 0 && intKey < obj.length) {
-          return obj[intKey];
-        } else if (intKey < 0 && (obj.length + intKey) >= 0) {
-          return obj[obj.length + intKey];
+      if (openIdx > 0) {
+        final targetExpr = expr.substring(0, openIdx).trim();
+        final rawKey = expr.substring(openIdx + 1, expr.length - 1).trim();
+        final hasTopOp = _findTopLevelOp(
+              targetExpr,
+              ['||', '&&', '==', '!=', '<=', '>=', '<', '>', '+', '-', '*', '/', '%'],
+            ) !=
+            -1;
+        if (targetExpr.isNotEmpty && !hasTopOp && !targetExpr.contains('(')) {
+          final obj = eval(targetExpr, scope, functions: functions, stdinReader: stdinReader, out: out);
+          final key = eval(rawKey, scope, functions: functions, stdinReader: stdinReader, out: out);
+          if (obj is List && key is num) {
+            final intKey = key.toInt();
+            if (intKey >= 0 && intKey < obj.length) {
+              return obj[intKey];
+            } else if (intKey < 0 && (obj.length + intKey) >= 0) {
+              return obj[obj.length + intKey];
+            }
+          }
+          if (obj is Map) {
+            final keyStr = key?.toString() ?? rawKey.replaceAll('"', '').replaceAll("'", "");
+            return obj[keyStr] ?? obj[key];
+          }
+          if (obj is String && key is num) {
+            final intKey = key.toInt();
+            if (intKey >= 0 && intKey < obj.length) {
+              return obj[intKey];
+            } else if (intKey < 0 && (obj.length + intKey) >= 0) {
+              return obj[obj.length + intKey];
+            }
+          }
         }
       }
     }
@@ -1788,7 +2076,10 @@ class _ExprEval {
         } else if (paren == 0 && bracket == 0 && brace == 0 && c == '.') {
           final before = i > 0 ? str[i - 1] : '';
           final after = i + 1 < str.length ? str[i + 1] : '';
-          if (before != ' ' && after != ' ' && !RegExp(r'\d').hasMatch(before)) {
+          final leftToken = str.substring(0, i).trim();
+          final isDecimalNumber =
+              RegExp(r'^\d+$').hasMatch(leftToken) && RegExp(r'\d').hasMatch(after);
+          if (before != ' ' && after != ' ' && !isDecimalNumber) {
             lastIdx = i;
           }
         }
@@ -2169,33 +2460,106 @@ class _PythonInterpreter {
 // 2. C / C++ / JAVA / C# REAL INTERPRETER
 // ============================================================================
 
+class _MissingFuncSentinel {
+  const _MissingFuncSentinel();
+}
+
+const _cFuncNotFound = _MissingFuncSentinel();
+
+class _CFunction {
+  final String name;
+  final List<String> params;
+  final String body;
+  _CFunction(this.name, this.params, this.body);
+}
+
 class _CInterpreter {
   final String languageKey;
   final _StdinReader stdinReader;
   final Map<String, dynamic> scope = {};
+  final Map<String, Map<String, dynamic>> _structDefs;
+  final Map<String, _CFunction> _cFunctions;
   bool _breakRequested = false;
+  bool _continueRequested = false;
+  bool _returnRequested = false;
+  dynamic _returnValue;
 
-  _CInterpreter(this.languageKey, [_StdinReader? stdin])
-      : stdinReader = stdin ?? _StdinReader('') {
+  _CInterpreter(
+    this.languageKey, [
+    _StdinReader? stdin,
+    Map<String, Map<String, dynamic>>? sharedStructs,
+    Map<String, _CFunction>? sharedFuncs,
+  ])  : stdinReader = stdin ?? _StdinReader(''),
+        _structDefs = sharedStructs ?? {},
+        _cFunctions = sharedFuncs ?? {} {
     scope['Math'] = _MathModule();
     scope['math'] = _MathModule();
     scope['std'] = _MathModule();
   }
 
+  Map<String, dynamic> _newStructInstance(String structName) {
+    final template = _structDefs[structName];
+    if (template == null) return <String, dynamic>{};
+    return Map<String, dynamic>.from(template);
+  }
+
+  dynamic _callFunction(
+    String fname,
+    List<dynamic> fargs,
+    StringBuffer out,
+    StringBuffer err,
+  ) {
+    final func = _cFunctions[fname];
+    if (func == null) return _cFuncNotFound;
+    final sub = _CInterpreter(languageKey, stdinReader, _structDefs, _cFunctions);
+    sub.scope['__c_call__'] = (String n, List<dynamic> a) => sub._callFunction(n, a, out, err);
+    for (int p = 0; p < func.params.length && p < fargs.length; p++) {
+      sub.scope[func.params[p]] = fargs[p];
+    }
+    sub._executeBlock(func.body, out, err);
+    return sub._returnValue;
+  }
+
   void run(String code, StringBuffer out, StringBuffer err) {
-    // Strip comments, preprocessor includes, namespace directives, and imports
-    String clean = code
-        .replaceAll(RegExp(r'//[^\n]*'), '')
-        .replaceAll(RegExp(r'/\*[\s\S]*?\*/'), '')
-        .replaceAll(RegExp(r'#include\s*<[^>]+>'), '')
-        .replaceAll(RegExp(r'#include\s*"[^"]+"'), '')
+    // 1. Parse simple #define NAME VALUE macro constants
+    var working = code.replaceAll(RegExp(r'//[^\n]*'), '').replaceAll(RegExp(r'/\*[\s\S]*?\*/'), '');
+    working = working.replaceAllMapped(
+      RegExp(r'^[ \t]*#define[ \t]+([a-zA-Z_]\w*)[ \t]+([^\r\n]+)', multiLine: true),
+      (m) {
+        final macroName = m.group(1)!;
+        final macroExpr = m.group(2)!.trim();
+        if (macroExpr.isNotEmpty) {
+          scope[macroName] = _ExprEval.eval(macroExpr, scope, stdinReader: stdinReader, out: out);
+        }
+        return '';
+      },
+    );
+
+    // 2. Strip preprocessor includes, namespace directives, and imports
+    String clean = working
+        .replaceAll(RegExp(r'^[ \t]*#[^\r\n]*', multiLine: true), '')
         .replaceAll(RegExp(r'using\s+namespace\s+\w+;'), '')
         .replaceAll(RegExp(r'import\s+java\.[^;]+;'), '')
         .replaceAll(RegExp(r'using\s+System[^;]*;'), '');
 
-    // Extract body of main() or Main() or top-level statements
+    // 3. Unwrap outer Java / C# class wrapper if present (never unwrap C struct)
+    final classMatch = RegExp(
+      r'(?:public\s+|internal\s+)?class\s+[a-zA-Z_]\w*\s*\{',
+    ).firstMatch(clean);
+    if (classMatch != null && RegExp(r'\bmain\s*\(', caseSensitive: false).hasMatch(clean)) {
+      final startBrace = classMatch.end - 1;
+      final endBrace = _ExprEval._findMatchingBrace(clean, startBrace);
+      if (endBrace != -1) {
+        clean = clean.substring(startBrace + 1, endBrace);
+      }
+    }
+
+    // 4. Extract struct & typedef struct definitions
+    clean = _extractStructDefinitions(clean);
+
+    // 5. Find main() or Main() and parse top-level functions & globals
     final mainHeader = RegExp(
-      r'(?:int|void|public\s+static\s+void|static\s+void)\s+main\s*\([^)]*\)\s*\{',
+      r'(?:public\s+|private\s+|static\s+|inline\s+)*(?:int|void)\s+main\s*\([^)]*\)\s*\{',
       caseSensitive: false,
     ).firstMatch(clean);
 
@@ -2204,18 +2568,118 @@ class _CInterpreter {
       final startBrace = mainHeader.end - 1;
       final endBrace = _ExprEval._findMatchingBrace(clean, startBrace);
       if (endBrace != -1) {
+        final outsideMain = '${clean.substring(0, mainHeader.start)}\n${clean.substring(endBrace + 1)}';
+        _parseTopLevelDeclsAndFunctions(outsideMain);
         execBlock = clean.substring(startBrace + 1, endBrace);
       }
     }
 
+    scope['__c_call__'] = (String fname, List<dynamic> fargs) => _callFunction(fname, fargs, out, err);
     _executeBlock(execBlock, out, err);
+  }
+
+  String _extractStructDefinitions(String src) {
+    var result = src;
+    final structHeadRegex = RegExp(r'(typedef\s+)?struct(?:\s+([a-zA-Z_]\w*))?\s*\{');
+    while (true) {
+      final m = structHeadRegex.firstMatch(result);
+      if (m == null) break;
+      final isTypedef = m.group(1) != null;
+      final tagName = m.group(2);
+      final openBrace = m.end - 1;
+      final closeBrace = _ExprEval._findMatchingBrace(result, openBrace);
+      if (closeBrace == -1) break;
+      final semiIdx = result.indexOf(';', closeBrace + 1);
+      if (semiIdx == -1) break;
+
+      final body = result.substring(openBrace + 1, closeBrace);
+      final trailing = result.substring(closeBrace + 1, semiIdx).trim();
+
+      final fields = <String, dynamic>{};
+      for (final rawStmt in body.split(';')) {
+        final stmt = rawStmt.trim();
+        if (stmt.isEmpty) continue;
+        final fm = RegExp(
+          r'^(?:unsigned\s+|signed\s+|const\s+)?(int|long|short|float|double|char|bool|string|String)\s+(.+)$',
+        ).firstMatch(stmt);
+        if (fm == null) continue;
+        final ftype = fm.group(1)!;
+        final decls = _ExprEval._splitTopLevel(fm.group(2)!, ',');
+        for (final d in decls) {
+          final cleanName = d.replaceAll('*', '').replaceAll(RegExp(r'\[[^\]]*\]'), '').trim();
+          if (cleanName.isEmpty) continue;
+          final isCharArr = ftype == 'char' && d.contains('[');
+          if (isCharArr || ftype == 'char' || ftype == 'string' || ftype == 'String') {
+            fields[cleanName] = '';
+          } else if (ftype == 'float' || ftype == 'double') {
+            fields[cleanName] = 0.0;
+          } else {
+            fields[cleanName] = 0;
+          }
+        }
+      }
+
+      if (tagName != null && tagName.isNotEmpty) {
+        _structDefs[tagName] = fields;
+      }
+      if (isTypedef && trailing.isNotEmpty) {
+        final aliasName = trailing.split(RegExp(r'[\s,]')).firstWhere((t) => t.isNotEmpty, orElse: () => '');
+        if (aliasName.isNotEmpty) {
+          _structDefs[aliasName] = fields;
+        }
+      }
+
+      String replacement = '';
+      if (!isTypedef && trailing.isNotEmpty && tagName != null && tagName.isNotEmpty) {
+        replacement = 'struct $tagName $trailing;';
+      }
+      result = '${result.substring(0, m.start)}$replacement${result.substring(semiIdx + 1)}';
+    }
+    return result;
+  }
+
+  void _parseTopLevelDeclsAndFunctions(String outsideMain) {
+    final items = _splitStatementsAndBlocks(outsideMain);
+    for (final raw in items) {
+      final item = raw.trim();
+      if (item.isEmpty) continue;
+      if (item.endsWith('}')) {
+        final headerEnd = item.indexOf('{');
+        if (headerEnd != -1) {
+          final header = item.substring(0, headerEnd).trim();
+          final body = item.substring(headerEnd + 1, item.length - 1);
+          final fnMatch = RegExp(
+            r'^(?:public\s+|private\s+|static\s+|inline\s+)*(?:struct\s+)?[a-zA-Z_]\w*(?:\s*[\*&]+)?\s+([a-zA-Z_]\w*)\s*\(([^)]*)\)$',
+          ).firstMatch(header);
+          if (fnMatch != null) {
+            final fname = fnMatch.group(1)!;
+            if (!{'if', 'for', 'while', 'switch', 'main'}.contains(fname)) {
+              final rawParams = fnMatch.group(2)!.trim();
+              final params = <String>[];
+              if (rawParams.isNotEmpty && rawParams != 'void') {
+                for (final p in _ExprEval._splitTopLevel(rawParams, ',')) {
+                  final cleaned = p.replaceAll(RegExp(r'\[[^\]]*\]'), '').replaceAll('*', '').replaceAll('&', '').trim();
+                  final words = cleaned.split(RegExp(r'\s+'));
+                  if (words.isNotEmpty && words.last.isNotEmpty) {
+                    params.add(words.last);
+                  }
+                }
+              }
+              _cFunctions[fname] = _CFunction(fname, params, body);
+              continue;
+            }
+          }
+        }
+      }
+      _executeSimpleStatement(item.replaceAll(RegExp(r';\s*$'), ''));
+    }
   }
 
   void _executeBlock(String block, StringBuffer out, StringBuffer err) {
     final tokens = _splitStatementsAndBlocks(block);
 
     for (final token in tokens) {
-      if (_breakRequested) break;
+      if (_breakRequested || _continueRequested || _returnRequested) break;
 
       final trimmed = token.trim();
       if (trimmed.isEmpty) continue;
@@ -2225,7 +2689,22 @@ class _CInterpreter {
         break;
       }
 
-      if (trimmed == 'return;' || trimmed.startsWith('return ') || trimmed == 'return 0;') {
+      if (trimmed == 'continue;' || trimmed == 'continue') {
+        _continueRequested = true;
+        break;
+      }
+
+      if (trimmed == 'return;' || trimmed == 'return') {
+        _returnRequested = true;
+        _returnValue = null;
+        break;
+      }
+      if (trimmed.startsWith('return ')) {
+        final retExpr = trimmed.substring(7).replaceAll(RegExp(r';\s*$'), '').trim();
+        _returnValue = retExpr.isNotEmpty
+            ? _ExprEval.eval(retExpr, scope, stdinReader: stdinReader, out: out)
+            : null;
+        _returnRequested = true;
         break;
       }
 
@@ -2254,76 +2733,99 @@ class _CInterpreter {
         continue;
       }
 
-      // 5. C++ cin: cin >> a >> b;
+      // 5. fgets: fgets(buf, size, stdin);
+      final fgetsMatch = RegExp(r'^fgets\s*\(\s*([^,]+),[^)]*\);?$').firstMatch(trimmed);
+      if (fgetsMatch != null) {
+        final lval = fgetsMatch.group(1)!.trim();
+        _assignLValue(lval, stdinReader.readLine(''));
+        continue;
+      }
+
+      // 6. C++ cin: cin >> a >> b;
       if (trimmed.startsWith('std::cin') || trimmed.startsWith('cin')) {
         _executeCin(trimmed);
         continue;
       }
 
-      // 6. for loop: for (init; cond; step) { body }
-      final forMatch = RegExp(r'^for\s*\(\s*(.*?)\s*;\s*(.*?)\s*;\s*(.*?)\s*\)\s*\{([\s\S]*)\}$').firstMatch(trimmed);
-      if (forMatch != null) {
-        final init = forMatch.group(1)!.trim();
-        final cond = forMatch.group(2)!.trim();
-        final step = forMatch.group(3)!.trim();
-        final body = forMatch.group(4)!;
+      // 7. for loop (both braced { body } and single-statement)
+      if (RegExp(r'^for\s*\(').hasMatch(trimmed)) {
+        final openParen = trimmed.indexOf('(');
+        final closeParen = _ExprEval._findMatchingBrace(trimmed, openParen, openChar: '(', closeChar: ')');
+        if (closeParen != -1) {
+          final header = trimmed.substring(openParen + 1, closeParen).trim();
+          final afterParen = trimmed.substring(closeParen + 1).trim();
 
-        if (init.isNotEmpty) _executeSimpleStatement(init);
-
-        int guard = 0;
-        while (_ExprEval._isTruthy(_ExprEval.eval(cond, scope, stdinReader: stdinReader, out: out))) {
-          if (++guard > 5000) break;
-          _executeBlock(body, out, err);
-          if (_breakRequested) {
-            _breakRequested = false;
-            break;
+          // Check range-for in C++: for (int num : numbers)
+          final rangeMatch = RegExp(r'^(?:int|auto|var|const\s+auto&?)\s+([a-zA-Z_]\w*)\s*:\s*([a-zA-Z_]\w*)$').firstMatch(header);
+          if (rangeMatch != null) {
+            final loopVar = rangeMatch.group(1)!;
+            final listVar = rangeMatch.group(2)!;
+            final body = _unwrapBracedBody(afterParen);
+            final listVal = scope[listVar];
+            if (listVal is List) {
+              for (final item in listVal) {
+                if (_returnRequested) break;
+                scope[loopVar] = item;
+                _executeBlock(body, out, err);
+                _continueRequested = false;
+                if (_breakRequested) {
+                  _breakRequested = false;
+                  break;
+                }
+              }
+            }
+            continue;
           }
-          if (step.isNotEmpty) _executeSimpleStatement(step);
+
+          final parts = _ExprEval._splitTopLevel(header, ';');
+          if (parts.length == 3) {
+            final init = parts[0].trim();
+            final cond = parts[1].trim();
+            final step = parts[2].trim();
+            final body = _unwrapBracedBody(afterParen);
+
+            if (init.isNotEmpty) _executeSimpleStatement(init);
+            int guard = 0;
+            while (cond.isEmpty || _ExprEval._isTruthy(_ExprEval.eval(cond, scope, stdinReader: stdinReader, out: out))) {
+              if (++guard > 5000 || _returnRequested) break;
+              _executeBlock(body, out, err);
+              _continueRequested = false;
+              if (_returnRequested) break;
+              if (_breakRequested) {
+                _breakRequested = false;
+                break;
+              }
+              if (step.isNotEmpty) _executeSimpleStatement(step);
+            }
+            continue;
+          }
         }
-        continue;
       }
 
-      // 7. range-for in C++: for (int num : numbers) { body }
-      final rangeForMatch = RegExp(r'^for\s*\(\s*(?:int|auto|var)?\s*([a-zA-Z_]\w*)\s*:\s*([a-zA-Z_]\w*)\s*\)\s*\{([\s\S]*)\}$').firstMatch(trimmed);
-      if (rangeForMatch != null) {
-        final loopVar = rangeForMatch.group(1)!;
-        final listVar = rangeForMatch.group(2)!;
-        final body = rangeForMatch.group(3)!;
-
-        final listVal = scope[listVar];
-        if (listVal is List) {
-          for (final item in listVal) {
-            scope[loopVar] = item;
+      // 8. while loop (braced or single-statement)
+      if (RegExp(r'^while\s*\(').hasMatch(trimmed)) {
+        final openParen = trimmed.indexOf('(');
+        final closeParen = _ExprEval._findMatchingBrace(trimmed, openParen, openChar: '(', closeChar: ')');
+        if (closeParen != -1) {
+          final cond = trimmed.substring(openParen + 1, closeParen).trim();
+          final body = _unwrapBracedBody(trimmed.substring(closeParen + 1).trim());
+          int guard = 0;
+          while (_ExprEval._isTruthy(_ExprEval.eval(cond, scope, stdinReader: stdinReader, out: out))) {
+            if (++guard > 5000 || _returnRequested) break;
             _executeBlock(body, out, err);
+            _continueRequested = false;
+            if (_returnRequested) break;
             if (_breakRequested) {
               _breakRequested = false;
               break;
             }
           }
+          continue;
         }
-        continue;
-      }
-
-      // 8. while loop: while (cond) { body }
-      final whileMatch = RegExp(r'^while\s*\(\s*(.*?)\s*\)\s*\{([\s\S]*)\}$').firstMatch(trimmed);
-      if (whileMatch != null) {
-        final cond = whileMatch.group(1)!.trim();
-        final body = whileMatch.group(2)!;
-
-        int guard = 0;
-        while (_ExprEval._isTruthy(_ExprEval.eval(cond, scope, stdinReader: stdinReader, out: out))) {
-          if (++guard > 5000) break;
-          _executeBlock(body, out, err);
-          if (_breakRequested) {
-            _breakRequested = false;
-            break;
-          }
-        }
-        continue;
       }
 
       // 9. printf("...", args...)
-      final printfMatch = RegExp(r'^printf\s*\(\s*(".*?")\s*(?:,\s*([\s\S]*?))?\s*\);?$').firstMatch(trimmed);
+      final printfMatch = RegExp(r'^printf\s*\(\s*("[\s\S]*?")\s*(?:,\s*([\s\S]*?))?\s*\);?$').firstMatch(trimmed);
       if (printfMatch != null) {
         final rawFmt = printfMatch.group(1)!;
         final fmt = _ExprEval.eval(rawFmt, scope, stdinReader: stdinReader, out: out)?.toString() ?? '';
@@ -2384,51 +2886,74 @@ class _CInterpreter {
     }
   }
 
+  static String _unwrapBracedBody(String rawBody) {
+    final t = rawBody.trim();
+    if (t.startsWith('{') && t.endsWith('}')) {
+      return t.substring(1, t.length - 1);
+    }
+    return t;
+  }
+
   void _executeScanf(String stmt) {
-    final scanfMatch = RegExp(r'^scanf\s*\(\s*(".*?")\s*,\s*([\s\S]*?)\s*\);?$').firstMatch(stmt);
+    final scanfMatch = RegExp(r'^scanf\s*\(\s*("[\s\S]*?")\s*,\s*([\s\S]*?)\s*\);?$').firstMatch(stmt);
     if (scanfMatch == null) return;
-    final fmt = scanfMatch.group(1)!;
+    final rawFmt = scanfMatch.group(1)!.replaceAll('%%', '');
     final rawVars = scanfMatch.group(2)!.trim();
-    final varNames = _ExprEval._splitTopLevel(rawVars, ',')
-        .map((v) => v.trim().replaceAll('&', '').trim())
+    final varTargets = _ExprEval._splitTopLevel(rawVars, ',')
+        .map((v) => v.trim().replaceFirst(RegExp(r'^&+'), '').trim())
         .toList();
 
-    final specifiers = RegExp(r'%[0-9.]*([dfisc]|lf)').allMatches(fmt).map((m) => m.group(1)!).toList();
+    final specMatches = RegExp(
+      r'%(?:\*|([0-9]+))?(?:ll|l|h)?(\[\^[^\]]+\]|[diuxofFeEgGcsp])',
+    ).allMatches(rawFmt).toList();
 
-    for (int k = 0; k < varNames.length; k++) {
-      final vname = varNames[k];
-      final spec = k < specifiers.length ? specifiers[k] : 'd';
-      if (spec == 'd' || spec == 'i') {
-        scope[vname] = stdinReader.readInt(10);
-      } else if (spec == 'f' || spec == 'lf') {
-        scope[vname] = stdinReader.readDouble(10.0);
+    stdinReader.beginPromptGroup();
+    for (int k = 0; k < varTargets.length; k++) {
+      final target = varTargets[k];
+      final m = k < specMatches.length ? specMatches[k] : null;
+      final widthStr = m?.group(1);
+      final maxWidth = widthStr != null ? int.tryParse(widthStr) : null;
+      final spec = m?.group(2) ?? 'd';
+
+      if (spec == 'd' || spec == 'i' || spec == 'u' || spec == 'x' || spec == 'o') {
+        _assignLValue(target, stdinReader.readInt(0));
+      } else if (spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G') {
+        _assignLValue(target, stdinReader.readDouble(0.0));
       } else if (spec == 'c') {
         final t = stdinReader.readToken('A');
-        scope[vname] = t.isNotEmpty ? t[0] : 'A';
+        _assignLValue(target, t.isNotEmpty ? t[0] : 'A');
+      } else if (spec.startsWith('[')) {
+        _assignLValue(target, stdinReader.readLine(''));
       } else {
-        scope[vname] = stdinReader.readToken('Student');
+        var strVal = stdinReader.readToken('');
+        if (maxWidth != null && strVal.length > maxWidth) {
+          strVal = strVal.substring(0, maxWidth);
+        }
+        _assignLValue(target, strVal);
       }
     }
+    stdinReader.endPromptGroup();
   }
 
   void _executeCin(String stmt) {
     final parts = stmt.replaceFirst(RegExp(r'^(?:std::)?cin\s*>>\s*'), '').replaceAll(RegExp(r';\s*$'), '').split('>>');
+    stdinReader.beginPromptGroup();
     for (final p in parts) {
-      final varName = p.trim();
-      if (varName.isNotEmpty) {
-        final cur = scope[varName];
-        if (cur is double) {
-          scope[varName] = stdinReader.readDouble(10.0);
-        } else if (cur is int) {
-          scope[varName] = stdinReader.readInt(10);
-        } else {
-          final token = stdinReader.readToken('10');
-          final asInt = int.tryParse(token);
-          final asDouble = double.tryParse(token);
-          scope[varName] = asInt ?? (asDouble ?? token);
-        }
+      final target = p.trim();
+      if (target.isEmpty) continue;
+      final cur = _ExprEval.eval(target, scope, stdinReader: stdinReader);
+      if (cur is double) {
+        _assignLValue(target, stdinReader.readDouble(0.0));
+      } else if (cur is int) {
+        _assignLValue(target, stdinReader.readInt(0));
+      } else {
+        final token = stdinReader.readToken('0');
+        final asInt = int.tryParse(token);
+        final asDouble = double.tryParse(token);
+        _assignLValue(target, asInt ?? (asDouble ?? token));
       }
     }
+    stdinReader.endPromptGroup();
   }
 
   void _executeSwitch(String stmt, StringBuffer out, StringBuffer err) {
@@ -2559,22 +3084,32 @@ class _CInterpreter {
         if (condEnd == -1) break;
         final cond = text.substring(condStart + 1, condEnd).trim();
 
-        final braceStart = text.indexOf('{', condEnd);
-        if (braceStart == -1) break;
-        final braceEnd = _ExprEval._findMatchingBrace(text, braceStart);
-        if (braceEnd == -1) break;
-        final body = text.substring(braceStart + 1, braceEnd).trim();
-
-        branches.add(_IfBranch(cond, body));
-        text = text.substring(braceEnd + 1).trim();
+        final afterCond = text.substring(condEnd + 1).trim();
+        if (afterCond.startsWith('{')) {
+          final braceStart = text.indexOf('{', condEnd);
+          final braceEnd = _ExprEval._findMatchingBrace(text, braceStart);
+          if (braceEnd == -1) break;
+          final body = text.substring(braceStart + 1, braceEnd).trim();
+          branches.add(_IfBranch(cond, body));
+          text = text.substring(braceEnd + 1).trim();
+        } else {
+          // Single-statement braceless branch (up to else or end)
+          final semiIdx = afterCond.indexOf(';');
+          final body = semiIdx != -1 ? afterCond.substring(0, semiIdx + 1).trim() : afterCond;
+          branches.add(_IfBranch(cond, body));
+          text = semiIdx != -1 ? afterCond.substring(semiIdx + 1).trim() : '';
+        }
       } else if (text.startsWith('else')) {
-        final braceStart = text.indexOf('{');
-        if (braceStart == -1) break;
-        final braceEnd = _ExprEval._findMatchingBrace(text, braceStart);
-        if (braceEnd == -1) break;
-        final body = text.substring(braceStart + 1, braceEnd).trim();
-
-        branches.add(_IfBranch(null, body));
+        final afterElse = text.substring(4).trim();
+        if (afterElse.startsWith('{')) {
+          final braceStart = text.indexOf('{');
+          final braceEnd = _ExprEval._findMatchingBrace(text, braceStart);
+          if (braceEnd == -1) break;
+          final body = text.substring(braceStart + 1, braceEnd).trim();
+          branches.add(_IfBranch(null, body));
+        } else {
+          branches.add(_IfBranch(null, afterElse));
+        }
         break;
       } else {
         break;
@@ -2596,13 +3131,75 @@ class _CInterpreter {
 
     int guard = 0;
     do {
-      if (++guard > 5000) break;
+      if (++guard > 5000 || _returnRequested) break;
       _executeBlock(body, out, err);
+      _continueRequested = false;
+      if (_returnRequested) break;
       if (_breakRequested) {
         _breakRequested = false;
         break;
       }
     } while (_ExprEval._isTruthy(_ExprEval.eval(cond, scope, stdinReader: stdinReader, out: out)));
+  }
+
+  void _assignLValue(String rawTarget, dynamic value) {
+    var target = rawTarget.trim();
+    while (target.startsWith('&')) {
+      target = target.substring(1).trim();
+    }
+    // 1. Struct array member: s[j].roll
+    final structArrField = RegExp(r'^([a-zA-Z_]\w*)\s*\[\s*([^\]]+)\s*\]\s*\.\s*([a-zA-Z_]\w*)$').firstMatch(target);
+    if (structArrField != null) {
+      final arrName = structArrField.group(1)!;
+      final idxVal = _ExprEval.eval(structArrField.group(2)!, scope, stdinReader: stdinReader);
+      final field = structArrField.group(3)!;
+      final arr = scope[arrName];
+      if (arr is List && idxVal is num) {
+        final idx = idxVal.toInt();
+        while (arr.length <= idx && idx < 10000) {
+          arr.add(<String, dynamic>{});
+        }
+        if (idx >= 0 && idx < arr.length) {
+          if (arr[idx] is! Map) arr[idx] = <String, dynamic>{};
+          (arr[idx] as Map<String, dynamic>)[field] = value;
+        }
+      }
+      return;
+    }
+
+    // 2. Single struct member: s.roll
+    final structField = RegExp(r'^([a-zA-Z_]\w*)\s*\.\s*([a-zA-Z_]\w*)$').firstMatch(target);
+    if (structField != null) {
+      final objName = structField.group(1)!;
+      final field = structField.group(2)!;
+      if (scope[objName] is! Map) scope[objName] = <String, dynamic>{};
+      (scope[objName] as Map<String, dynamic>)[field] = value;
+      return;
+    }
+
+    // 3. Array element: arr[j]
+    final arrElem = RegExp(r'^([a-zA-Z_]\w*)\s*\[\s*([^\]]+)\s*\]$').firstMatch(target);
+    if (arrElem != null) {
+      final arrName = arrElem.group(1)!;
+      final idxVal = _ExprEval.eval(arrElem.group(2)!, scope, stdinReader: stdinReader);
+      final arr = scope[arrName];
+      if (arr is List && idxVal is num) {
+        final idx = idxVal.toInt();
+        if (idx >= 0 && idx < arr.length) {
+          arr[idx] = value;
+        } else if (idx == arr.length) {
+          arr.add(value);
+        }
+      } else if (arr is Map) {
+        arr[idxVal?.toString() ?? arrElem.group(2)!] = value;
+      }
+      return;
+    }
+
+    // 4. Scalar variable
+    if (RegExp(r'^[a-zA-Z_]\w*$').hasMatch(target)) {
+      scope[target] = value;
+    }
   }
 
   void _executeSimpleStatement(String stmt) {
@@ -2612,41 +3209,61 @@ class _CInterpreter {
     }
     if (s.isEmpty) return;
 
-    // Increment / decrement: i++, ++i, i--, --i
-    if (RegExp(r'^([a-zA-Z_]\w*)\+\+$').hasMatch(s) || RegExp(r'^\+\+([a-zA-Z_]\w*)$').hasMatch(s)) {
-      final name = s.replaceAll('+', '').trim();
-      if (scope[name] is num) scope[name] = (scope[name] as num) + 1;
+    // Increment / decrement: i++, ++i, i--, --i, s[j].roll++, s.roll++
+    final incMatch = RegExp(r'^(.+?)\+\+$').firstMatch(s) ?? RegExp(r'^\+\+(.+)$').firstMatch(s);
+    if (incMatch != null && !s.contains('=')) {
+      final lval = incMatch.group(1)!.trim();
+      final cur = _ExprEval.eval(lval, scope, stdinReader: stdinReader);
+      if (cur is num) _assignLValue(lval, cur + 1);
       return;
     }
-    if (RegExp(r'^([a-zA-Z_]\w*)--$').hasMatch(s) || RegExp(r'^--([a-zA-Z_]\w*)$').hasMatch(s)) {
-      final name = s.replaceAll('-', '').trim();
-      if (scope[name] is num) scope[name] = (scope[name] as num) - 1;
+    final decMatch = RegExp(r'^(.+?)--$').firstMatch(s) ?? RegExp(r'^--(.+)$').firstMatch(s);
+    if (decMatch != null && !s.contains('=')) {
+      final lval = decMatch.group(1)!.trim();
+      final cur = _ExprEval.eval(lval, scope, stdinReader: stdinReader);
+      if (cur is num) _assignLValue(lval, cur - 1);
       return;
     }
 
-    // In-place assignment: sum += i
-    final inPlace = RegExp(r'^([a-zA-Z_]\w*)\s*(\+=|-=|\*=|/=)\s*(.+)$').firstMatch(s);
+    // strcpy(dest, src) and strcat(dest, src) mutating C char buffers / struct fields
+    final strcpyMatch = RegExp(r'^strcpy\s*\(\s*([^,]+)\s*,\s*([\s\S]+)\)$').firstMatch(s);
+    if (strcpyMatch != null) {
+      final lval = strcpyMatch.group(1)!.trim();
+      final srcVal = _ExprEval.eval(strcpyMatch.group(2)!.trim(), scope, stdinReader: stdinReader)?.toString() ?? '';
+      _assignLValue(lval, srcVal);
+      return;
+    }
+    final strcatMatch = RegExp(r'^strcat\s*\(\s*([^,]+)\s*,\s*([\s\S]+)\)$').firstMatch(s);
+    if (strcatMatch != null) {
+      final lval = strcatMatch.group(1)!.trim();
+      final existing = _ExprEval.eval(lval, scope, stdinReader: stdinReader)?.toString() ?? '';
+      final suffix = _ExprEval.eval(strcatMatch.group(2)!.trim(), scope, stdinReader: stdinReader)?.toString() ?? '';
+      _assignLValue(lval, '$existing$suffix');
+      return;
+    }
+
+    // In-place assignment: sum += i, s[j].marks += 5
+    final inPlace = RegExp(r'^([a-zA-Z_][\w.\[\]]*)\s*(\+=|-=|\*=|/=)\s*(.+)$').firstMatch(s);
     if (inPlace != null) {
-      final name = inPlace.group(1)!;
+      final lval = inPlace.group(1)!.trim();
       final op = inPlace.group(2)!;
       final rhs = _ExprEval.eval(inPlace.group(3)!, scope, stdinReader: stdinReader);
-      final cur = scope[name];
+      final cur = _ExprEval.eval(lval, scope, stdinReader: stdinReader);
       if (cur is num && rhs is num) {
         if (op == '+=') {
-          scope[name] = cur + rhs;
+          _assignLValue(lval, cur + rhs);
         } else if (op == '-=') {
-          scope[name] = cur - rhs;
+          _assignLValue(lval, cur - rhs);
         } else if (op == '*=') {
-          scope[name] = cur * rhs;
+          _assignLValue(lval, cur * rhs);
         } else if (op == '/=') {
-          scope[name] = rhs != 0 ? cur / rhs : 0;
+          _assignLValue(lval, rhs != 0 ? cur / rhs : 0);
         }
       }
       return;
     }
 
-    // Vector / array declaration:
-    // int arr[] = {1, 2}; or int arr[10] = {1, 2}; or int[] arr = {1, 2}; or vector<int> arr = {1, 2}; or arr = {1, 2};
+    // Vector / array declaration: int arr[] = {1, 2}; vector<int> arr = {1, 2};
     final arrayDecl = RegExp(
       r'^(?:(?:const\s+)?(?:(?:std::)?vector<\w+>|(?:int|long|short|float|double|char|bool|string|String|auto|var)\s*(?:\[\s*\d*\s*\])?)\s+)?([a-zA-Z_]\w*)\s*(?:\[\s*\d*\s*\])?\s*=\s*\{([^}]*)\}$',
     ).firstMatch(s);
@@ -2657,22 +3274,55 @@ class _CInterpreter {
       return;
     }
 
-    // Array element assignment: arr[i] = val or arr[j + 1] = arr[j];
-    final arrAssign = RegExp(r'^([a-zA-Z_]\w*)\[([^\]]+)\]\s*=\s*(.+)$').firstMatch(s);
-    if (arrAssign != null) {
-      final arrName = arrAssign.group(1)!;
-      final idxExpr = arrAssign.group(2)!.trim();
-      final rhsExpr = arrAssign.group(3)!.trim();
-      final arr = scope[arrName];
-      final idxVal = _ExprEval.eval(idxExpr, scope, stdinReader: stdinReader);
-      final rhsVal = _ExprEval.eval(rhsExpr, scope, stdinReader: stdinReader);
-      if (arr is List && idxVal is num) {
-        final idx = idxVal.toInt();
-        if (idx >= 0 && idx < arr.length) {
-          arr[idx] = rhsVal;
-        } else if (idx == arr.length) {
-          arr.add(rhsVal);
+    // Struct array declaration: struct stdn s[i]; or stdn s[2] = {{1,"A",90},{2,"B",80}};
+    final structArrDecl = RegExp(
+      r'^(?:struct\s+)?([a-zA-Z_]\w*)\s+([a-zA-Z_]\w*)\s*\[\s*([^\]]*)\s*\](?:\s*=\s*\{([\s\S]*)\})?$',
+    ).firstMatch(s);
+    if (structArrDecl != null && (_structDefs.containsKey(structArrDecl.group(1)!) || s.startsWith('struct '))) {
+      final typeName = structArrDecl.group(1)!;
+      final varName = structArrDecl.group(2)!;
+      final sizeExpr = structArrDecl.group(3)!.trim();
+      final initRaw = structArrDecl.group(4)?.trim();
+      final initEntries = (initRaw != null && initRaw.isNotEmpty) ? _ExprEval._splitTopLevel(initRaw, ',') : <String>[];
+      int count = sizeExpr.isNotEmpty
+          ? ((_ExprEval.eval(sizeExpr, scope, stdinReader: stdinReader) as num?)?.toInt() ?? 0)
+          : initEntries.length;
+      count = count.clamp(0, 10000);
+      final list = List<dynamic>.generate(count, (_) => _newStructInstance(typeName), growable: true);
+      final fieldKeys = _structDefs[typeName]?.keys.toList() ?? <String>[];
+      for (int idx = 0; idx < initEntries.length && idx < list.length; idx++) {
+        var entry = initEntries[idx].trim();
+        if (entry.startsWith('{') && entry.endsWith('}')) {
+          entry = entry.substring(1, entry.length - 1);
         }
+        final vals = _ExprEval._splitTopLevel(entry, ',');
+        final map = list[idx] as Map<String, dynamic>;
+        for (int fk = 0; fk < vals.length && fk < fieldKeys.length; fk++) {
+          map[fieldKeys[fk]] = _ExprEval.eval(vals[fk].trim(), scope, stdinReader: stdinReader);
+        }
+      }
+      scope[varName] = list;
+      return;
+    }
+
+    // Single struct variable declaration: struct stdn s1; or struct stdn s1 = {1, "A", 90.0};
+    final structVarDecl = RegExp(
+      r'^(?:struct\s+)?([a-zA-Z_]\w*)\s+([a-zA-Z_]\w*(?:\s*,\s*[a-zA-Z_]\w*)*)(?:\s*=\s*\{([\s\S]*)\})?$',
+    ).firstMatch(s);
+    if (structVarDecl != null && (_structDefs.containsKey(structVarDecl.group(1)!) || s.startsWith('struct '))) {
+      final typeName = structVarDecl.group(1)!;
+      final vars = structVarDecl.group(2)!.split(',').map((v) => v.trim());
+      final initRaw = structVarDecl.group(3)?.trim();
+      for (final v in vars) {
+        final instance = _newStructInstance(typeName);
+        if (initRaw != null && initRaw.isNotEmpty) {
+          final fieldKeys = _structDefs[typeName]?.keys.toList() ?? <String>[];
+          final vals = _ExprEval._splitTopLevel(initRaw, ',');
+          for (int fk = 0; fk < vals.length && fk < fieldKeys.length; fk++) {
+            instance[fieldKeys[fk]] = _ExprEval.eval(vals[fk].trim(), scope, stdinReader: stdinReader);
+          }
+        }
+        scope[v] = instance;
       }
       return;
     }
@@ -2684,30 +3334,53 @@ class _CInterpreter {
       return;
     }
 
-    // General assignment or declaration: int sum = 0 or sum = 0 or int x = sc.nextInt();
-    final assignMatch = RegExp(r'^(?:(?:int|long|float|double|char|auto|var|const|string|String)\s+)?([a-zA-Z_]\w*)\s*=\s*(.+)$').firstMatch(s);
-    if (assignMatch != null) {
-      final name = assignMatch.group(1)!;
-      final rhs = assignMatch.group(2)!.trim();
-      scope[name] = _ExprEval.eval(rhs, scope, stdinReader: stdinReader);
-      return;
-    }
-
-    // Variable declaration without assignment: int num; or int a, b; or int arr[10];
-    final declNoAssign = RegExp(r'^(?:int|long|short|float|double|char|bool|string|String)\s+([a-zA-Z_]\w*(?:\s*,\s*[a-zA-Z_]\w*)*)(?:\[(\d+)\])?$').firstMatch(s);
-    if (declNoAssign != null) {
-      final vars = declNoAssign.group(1)!.split(',').map((v) => v.trim());
-      final sizeStr = declNoAssign.group(2);
-      final size = sizeStr != null ? int.tryParse(sizeStr) : null;
-      for (final v in vars) {
-        if (!scope.containsKey(v)) {
-          if (size != null) {
-            scope[v] = List<dynamic>.filled(size, 0, growable: true);
+    // LValue assignment (supports s[j].roll = val, s.roll = val, arr[j + 1] = val, x = val)
+    final eqIdx = _findTopLevelSingleEquals(s);
+    final typedPrefix = RegExp(
+      r'^(?:(?:unsigned|signed|const)\s+)?(?:int|long|short|float|double|char|bool|string|String|auto|var)\s+(.+)$',
+    ).firstMatch(s);
+    if (typedPrefix != null) {
+      final baseType = s.split(RegExp(r'\s+')).firstWhere((w) => !{'unsigned', 'signed', 'const'}.contains(w), orElse: () => 'int');
+      final declParts = _ExprEval._splitTopLevel(typedPrefix.group(1)!, ',');
+      for (final part in declParts) {
+        final p = part.trim();
+        if (p.isEmpty) continue;
+        final partEq = _findTopLevelSingleEquals(p);
+        if (partEq != -1) {
+          final lhs = p.substring(0, partEq).replaceAll(RegExp(r'\[[^\]]*\]'), '').replaceAll('*', '').trim();
+          final rhs = p.substring(partEq + 1).trim();
+          scope[lhs] = _ExprEval.eval(rhs, scope, stdinReader: stdinReader);
+        } else {
+          final arrM = RegExp(r'^([a-zA-Z_]\w*)\s*\[\s*([^\]]*)\s*\]$').firstMatch(p);
+          if (arrM != null) {
+            final vName = arrM.group(1)!;
+            final sizeExpr = arrM.group(2)!.trim();
+            if (baseType == 'char') {
+              scope[vName] = '';
+            } else {
+              final len = sizeExpr.isNotEmpty
+                  ? ((_ExprEval.eval(sizeExpr, scope, stdinReader: stdinReader) as num?)?.toInt() ?? 0).clamp(0, 10000)
+                  : 0;
+              scope[vName] = List<dynamic>.filled(len, (baseType == 'float' || baseType == 'double') ? 0.0 : 0, growable: true);
+            }
           } else {
-            scope[v] = s.startsWith('char') && s.contains('[') ? '' : 0;
+            final vName = p.replaceAll('*', '').trim();
+            if (vName.isNotEmpty && !scope.containsKey(vName)) {
+              scope[vName] = (baseType == 'float' || baseType == 'double')
+                  ? 0.0
+                  : ((baseType == 'string' || baseType == 'String' || baseType == 'char') ? '' : 0);
+            }
           }
         }
       }
+      return;
+    }
+
+    if (eqIdx != -1) {
+      final lhs = s.substring(0, eqIdx).trim();
+      final rhs = s.substring(eqIdx + 1).trim();
+      final val = _ExprEval.eval(rhs, scope, stdinReader: stdinReader);
+      _assignLValue(lhs, val);
       return;
     }
 
@@ -2715,28 +3388,112 @@ class _CInterpreter {
     _ExprEval.eval(s, scope, stdinReader: stdinReader);
   }
 
+  static int _findTopLevelSingleEquals(String str) {
+    int paren = 0;
+    int bracket = 0;
+    int brace = 0;
+    bool inQuotes = false;
+    String quoteChar = '';
+    for (int i = 0; i < str.length; i++) {
+      final c = str[i];
+      if ((c == '"' || c == "'") && (i == 0 || str[i - 1] != r'\')) {
+        if (!inQuotes) {
+          inQuotes = true;
+          quoteChar = c;
+        } else if (quoteChar == c) {
+          inQuotes = false;
+        }
+      }
+      if (!inQuotes) {
+        if (c == '(') {
+          paren++;
+        } else if (c == ')') {
+          paren--;
+        } else if (c == '[') {
+          bracket++;
+        } else if (c == ']') {
+          bracket--;
+        } else if (c == '{') {
+          brace++;
+        } else if (c == '}') {
+          brace--;
+        } else if (paren == 0 && bracket == 0 && brace == 0 && c == '=') {
+          final prev = i > 0 ? str[i - 1] : '';
+          final next = i + 1 < str.length ? str[i + 1] : '';
+          if (!'!=<>+-*/%'.contains(prev) && next != '=') {
+            return i;
+          }
+        }
+      }
+    }
+    return -1;
+  }
+
   String _formatPrintf(String fmt, List<dynamic> args) {
     int argIndex = 0;
-    return fmt.replaceAllMapped(RegExp(r'%[0-9.]*[dfisSc]'), (m) {
-      if (argIndex < args.length) {
+    return fmt.replaceAllMapped(
+      RegExp(r'%(%)|%([-+ 0#]*)(\d*)(?:\.(\d+))?(?:ll|l|h)?([dfisScuoxX])'),
+      (m) {
+        if (m.group(1) == '%') return '%';
+        if (argIndex >= args.length) return m.group(0)!;
         final val = args[argIndex++];
-        final spec = m.group(0)!;
-        if (spec.contains('d') || spec.contains('i')) {
-          return val is num ? val.toInt().toString() : val.toString();
-        } else if (spec.contains('f')) {
+        final flags = m.group(2) ?? '';
+        final width = int.tryParse(m.group(3) ?? '') ?? 0;
+        final precStr = m.group(4);
+        final prec = precStr != null ? int.tryParse(precStr) : null;
+        final conv = m.group(5) ?? 's';
+
+        String raw;
+        if (conv == 'd' || conv == 'i' || conv == 'u') {
           if (val is num) {
-            if (spec.contains('.')) {
-              final prec = int.tryParse(spec.replaceAll(RegExp(r'[^0-9]'), '')) ?? 2;
-              return val.toStringAsFixed(prec);
-            }
-            return val.toStringAsFixed(6);
+            raw = val.toInt().toString();
+          } else {
+            raw = int.tryParse(val?.toString() ?? '')?.toString() ?? (val?.toString() ?? '0');
           }
-          return val.toString();
+        } else if (conv == 'f') {
+          final decimals = prec ?? 6;
+          if (val is num) {
+            raw = val.toDouble().toStringAsFixed(decimals);
+          } else {
+            final parsed = double.tryParse(val?.toString() ?? '');
+            raw = parsed != null ? parsed.toStringAsFixed(decimals) : (val?.toString() ?? '0');
+          }
+        } else if (conv == 'x' || conv == 'X') {
+          final n = val is num ? val.toInt() : (int.tryParse(val?.toString() ?? '') ?? 0);
+          final hex = n.toRadixString(16);
+          raw = conv == 'X' ? hex.toUpperCase() : hex;
+        } else if (conv == 'o') {
+          final n = val is num ? val.toInt() : (int.tryParse(val?.toString() ?? '') ?? 0);
+          raw = n.toRadixString(8);
+        } else if (conv == 'c') {
+          if (val is int) {
+            raw = String.fromCharCode(val);
+          } else {
+            final s = val?.toString() ?? '';
+            raw = s.isNotEmpty ? s[0] : '';
+          }
+        } else {
+          raw = val?.toString() ?? '';
+          if (prec != null && raw.length > prec) {
+            raw = raw.substring(0, prec);
+          }
         }
-        return val.toString();
-      }
-      return m.group(0)!;
-    });
+
+        if (width > raw.length) {
+          if (flags.contains('-')) {
+            return raw.padRight(width, ' ');
+          }
+          if (flags.contains('0') && 'diufxXo'.contains(conv)) {
+            if (raw.startsWith('-')) {
+              return '-${raw.substring(1).padLeft(width - 1, '0')}';
+            }
+            return raw.padLeft(width, '0');
+          }
+          return raw.padLeft(width, ' ');
+        }
+        return raw;
+      },
+    );
   }
 
   static List<String> _splitStatementsAndBlocks(String code) {
@@ -2767,7 +3524,6 @@ class _CInterpreter {
         } else if (c == '}') {
           brace--;
           if (brace == 0 && paren == 0) {
-            // Check if followed immediately by 'else' or (for do-while) 'while'
             final lookahead = code.substring(i + 1).trimLeft();
             final currentToken = code.substring(start, i + 1).trimLeft();
             if (lookahead.startsWith('else')) {
@@ -2780,6 +3536,11 @@ class _CInterpreter {
             start = i + 1;
           }
         } else if (c == ';' && brace == 0 && paren == 0) {
+          final lookahead = code.substring(i + 1).trimLeft();
+          final currentToken = code.substring(start, i + 1).trimLeft();
+          if (currentToken.startsWith('if') && lookahead.startsWith('else')) {
+            continue;
+          }
           result.add(code.substring(start, i + 1).trim());
           start = i + 1;
         }
@@ -2927,8 +3688,10 @@ class _JSInterpreter {
         continue;
       }
 
-      // Variable declaration: const items = ["A", "B"]
-      final declMatch = RegExp(r'^(?:const|let|var)\s+([a-zA-Z_]\w*)\s*=\s*(.+)$').firstMatch(trimmed);
+      // Variable declaration: const items = ["A", "B"] or const student: Student = { ... }
+      final declMatch = RegExp(
+        r'^(?:const|let|var)\s+([a-zA-Z_]\w*)(?:\s*:\s*[a-zA-Z_<>[\]|?\s]+)?\s*=\s*([\s\S]+)$',
+      ).firstMatch(trimmed);
       if (declMatch != null) {
         final varName = declMatch.group(1)!;
         final rhs = declMatch.group(2)!.trim().replaceAll(RegExp(r';\s*$'), '');
@@ -3335,6 +4098,12 @@ class _ModernScriptInterpreter {
               final rawArgs = inPrintf.group(2)?.trim() ?? '';
               final args = rawArgs.isEmpty ? <dynamic>[] : _ExprEval._splitTopLevel(rawArgs, ',').map((a) => _ExprEval.eval(a, scope)).toList();
               out.write(_CInterpreter('go')._formatPrintf(fmt, args));
+              continue;
+            }
+            final inPrintln = RegExp(r'^fmt\.Println\s*\(([\s\S]*?)\);?$').firstMatch(inTrim);
+            if (inPrintln != null) {
+              final val = _ExprEval.eval(inPrintln.group(1)!.trim(), scope, stdinReader: stdinReader);
+              out.writeln(val?.toString() ?? '');
             }
           }
         }

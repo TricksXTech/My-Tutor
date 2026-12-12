@@ -47,9 +47,6 @@ class _CodeRunnerScreenState extends State<CodeRunnerScreen> {
       text: widget.initialCode ?? defaultCode,
       languageKey: _selectedLanguage,
     );
-    _codeController.addListener(() {
-      if (mounted) setState(() {});
-    });
   }
 
   @override
@@ -99,14 +96,18 @@ class _CodeRunnerScreenState extends State<CodeRunnerScreen> {
     final initialStdin = terminalText.isNotEmpty ? terminalText : panelText;
 
     if (initialStdin.isNotEmpty) {
-      final tokens = initialStdin.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
-      if (tokens.isNotEmpty) {
-        _accumulatedInputs.addAll(tokens);
+      final lines = initialStdin
+          .split(RegExp(r'\r?\n'))
+          .map((l) => l.trimRight())
+          .where((l) => l.isNotEmpty)
+          .toList();
+      if (lines.isNotEmpty) {
+        _accumulatedInputs.addAll(lines);
       } else {
         _accumulatedInputs.add(initialStdin);
       }
       setState(() {
-        _echoedInput = _accumulatedInputs.join(' ');
+        _echoedInput = _accumulatedInputs.join(' | ');
       });
     }
 
@@ -127,17 +128,21 @@ class _CodeRunnerScreenState extends State<CodeRunnerScreen> {
       return;
     }
 
-    // Support entering multiple tokens at once (e.g. "10 20") or one by one
-    final tokens = rawInput.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
-    if (tokens.isNotEmpty) {
-      _accumulatedInputs.addAll(tokens);
+    // Preserve full input lines (supports both multi-word readLine/input() and space-separated scanf tokens)
+    final lines = rawInput
+        .split(RegExp(r'\r?\n'))
+        .map((l) => l.trimRight())
+        .where((l) => l.isNotEmpty)
+        .toList();
+    if (lines.isNotEmpty) {
+      _accumulatedInputs.addAll(lines);
     } else {
       _accumulatedInputs.add(rawInput);
     }
 
     final combinedStdin = _accumulatedInputs.join('\n');
     setState(() {
-      _echoedInput = _accumulatedInputs.join(' ');
+      _echoedInput = _accumulatedInputs.join(' | ');
       _stdinController.text = combinedStdin;
     });
     _terminalInputController.clear();
@@ -359,7 +364,6 @@ class _CodeRunnerScreenState extends State<CodeRunnerScreen> {
     final langName = langInfo['name'] as String? ?? 'Python';
     final langIcon = langInfo['icon'] as String? ?? '💻';
     final fileExt = langInfo['fileExt'] as String? ?? 'txt';
-    final lineCount = _codeController.text.isEmpty ? 1 : _codeController.text.split('\n').length;
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -619,12 +623,20 @@ class _CodeRunnerScreenState extends State<CodeRunnerScreen> {
                           ),
                         ),
                         const Spacer(),
-                        Text(
-                          '$lineCount lines • UTF-8',
-                          style: GoogleFonts.firaCode(
-                            fontSize: 10,
-                            color: AppColors.textMuted,
-                          ),
+                        ValueListenableBuilder<TextEditingValue>(
+                          valueListenable: _codeController,
+                          builder: (context, value, _) {
+                            final lineCount = value.text.isEmpty
+                                ? 1
+                                : value.text.split('\n').length;
+                            return Text(
+                              '$lineCount lines • UTF-8',
+                              style: GoogleFonts.firaCode(
+                                fontSize: 10,
+                                color: AppColors.textMuted,
+                              ),
+                            );
+                          },
                         ),
                       ],
                     ),

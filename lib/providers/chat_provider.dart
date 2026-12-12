@@ -59,6 +59,8 @@ class ChatProvider extends ChangeNotifier {
     _currentChapterTitle = chapterTitle;
     _recognizedVoiceText = '';
     _ttsService.stop();
+    // Pre-warm the selected on-device GGUF engine in background while student types
+    _llmService.warmUpIfNeeded();
     notifyListeners();
   }
 
@@ -310,19 +312,21 @@ class ChatProvider extends ChangeNotifier {
     required VoidCallback onChapterCountIncrement,
   }) async {
     try {
-      // FIX ROOT CAUSE 6: History must only contain turns BEFORE the current message being answered
+      // History: Keep only clean prior completed turns in this room (exclude errors/stopped placeholders).
       final priorChapterMessages = _allMessages
           .where((m) =>
               m.chapterId == _currentChapterId &&
               m.id != liveAiMessage.id &&
               m.id != currentUserMessageId &&
-              m.text.trim().isNotEmpty)
+              m.text.trim().isNotEmpty &&
+              m.text != 'Response stopped by user.' &&
+              m.modelEngine != 'System Error')
           .toList();
-      final recentHistory = priorChapterMessages.length > 20
-          ? priorChapterMessages.sublist(priorChapterMessages.length - 20)
+      final recentHistory = priorChapterMessages.length > 6
+          ? priorChapterMessages.sublist(priorChapterMessages.length - 6)
           : priorChapterMessages;
 
-      // FIX ROOT CAUSE 9: Strip thinking tags from past assistant turns
+      // Strip thinking tags & control tokens from past assistant turns
       final conversationHistory = recentHistory
           .map((m) => {
                 'role': m.isUser ? 'user' : 'assistant',
@@ -331,6 +335,7 @@ class ChatProvider extends ChangeNotifier {
           .where((turn) => turn['content']!.trim().isNotEmpty)
           .toList();
 
+      int lastNotifyMs = 0;
       final replyResult = await _llmService.generateTutorReply(
         userPrompt: prompt,
         chapterTitle: _currentChapterTitle,
@@ -340,6 +345,9 @@ class ChatProvider extends ChangeNotifier {
         responseLanguage: settings.responseLanguage,
         onProgress: (partialText, engineName) {
           if (_isCancelled) return;
+          final now = DateTime.now().millisecondsSinceEpoch;
+          if (now - lastNotifyMs < 35) return;
+          lastNotifyMs = now;
           final idx = _allMessages.indexWhere((m) => m.id == aiMessageId);
           if (idx != -1) {
             _allMessages[idx] = ChatMessageModel(
@@ -421,11 +429,30 @@ class ChatProvider extends ChangeNotifier {
     }
   }
 
-  /// FIX ROOT CAUSE 9: Strips reasoning scratchpads (`<think>...</think>`) from stored messages
+  /// Strips reasoning scratchpads (`<think>...</think>`, Gemma 4 `<|channel>thought...<channel|>`) and control tokens
   static String stripThinkingTags(String text) {
-    if (!text.contains('<think>')) return text;
-    var cleaned = text.replaceAll(RegExp(r'<think>[\s\S]*?</think>', caseSensitive: false), '');
-    cleaned = cleaned.replaceAll(RegExp(r'<think>[\s\S]*$', caseSensitive: false), '');
+    var cleaned = text;
+    if (cleaned.contains('<|channel>') || cleaned.contains('<think>')) {
+      cleaned = cleaned
+          .replaceAll(RegExp(r'<\|channel>thought[\s\S]*?<channel\|>', caseSensitive: false), '')
+          .replaceAll(RegExp(r'<\|channel>thought[\s\S]*$', caseSensitive: false), '')
+          .replaceAll(RegExp(r'<think>[\s\S]*?</think>', caseSensitive: false), '')
+          .replaceAll(RegExp(r'<think>[\s\S]*$', caseSensitive: false), '');
+    }
+    if (cleaned.contains('<')) {
+      cleaned = cleaned
+          .replaceAll('<turn|>', '')
+          .replaceAll(RegExp(r'<\|turn>(?:system|user|model|assistant)?'), '')
+          .replaceAll('<channel|>', '')
+          .replaceAll('<start_of_turn>', '')
+          .replaceAll('<end_of_turn>', '')
+          .replaceAll('<end₀fₜurn>', '')
+          .replaceAll('<start₀fₜurn>', '')
+          .replaceAll('<|im_end|>', '')
+          .replaceAll('<|eot_id|>', '')
+          .replaceAll('<bos>', '')
+          .replaceAll('<eos>', '');
+    }
     return cleaned.trim();
   }
 

@@ -60,6 +60,12 @@ class LlmService {
   LlmMode _currentMode = LlmMode.builtinHinglish;
   LlmMode get currentMode => _currentMode;
 
+  bool _hasExplicitMode = false;
+  bool get hasExplicitMode => _hasExplicitMode;
+  void setHasExplicitMode(bool value) {
+    _hasExplicitMode = value;
+  }
+
   String? _activeGgufModelName;
   String get activeGgufModelName => _activeGgufModelName ?? AppConstants.gemmaModelName;
   void setActiveGgufModelName(String modelName) {
@@ -105,6 +111,36 @@ class LlmService {
   LlamaEngine? _engine;
   String? _loadedModelPath;
   EngineSession? _activeSession;
+  Future<bool>? _loadingFuture;
+
+  /// Pre-loads the active on-device GGUF engine in the background so the first
+  /// prompt starts generating without cold-load latency.
+  Future<void> warmUpIfNeeded() async {
+    if (_hasExplicitMode && _currentMode == LlmMode.builtinHinglish) {
+      return;
+    }
+    String? targetName;
+    if (_currentMode == LlmMode.gemmaGguf) {
+      targetName = AppConstants.gemmaModelName;
+    } else if (_currentMode == LlmMode.qwenGguf) {
+      targetName = AppConstants.qwenModelName;
+    } else if (_currentMode == LlmMode.llamaGguf) {
+      targetName = AppConstants.llamaModelName;
+    }
+    if (targetName != null &&
+        await checkModelStatus(targetName) != ModelStatus.ready) {
+      targetName = null;
+    }
+    targetName ??= await getReadyModelName();
+    if (targetName == null) return;
+
+    final file = await getDownloadedModelFile(targetName);
+    if (file == null) return;
+    if (_engine != null && _loadedModelPath == file.path && !_engine!.isDisposed) {
+      return;
+    }
+    await loadOnDeviceModel(modelName: targetName);
+  }
 
   /// FIX ROOT CAUSE 8: Full reset of active context, session, and KV cache on chat or model switch
   Future<void> resetChatContext() async {
@@ -307,6 +343,22 @@ class LlmService {
 
   /// Instantiates LlamaEngine in background isolate with local GGUF model path
   Future<bool> loadOnDeviceModel({String? modelName}) async {
+    if (_loadingFuture != null) {
+      await _loadingFuture;
+    }
+
+    final future = _loadOnDeviceModelInternal(modelName: modelName);
+    _loadingFuture = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_loadingFuture, future)) {
+        _loadingFuture = null;
+      }
+    }
+  }
+
+  Future<bool> _loadOnDeviceModelInternal({String? modelName}) async {
     final targetName = modelName ?? await getReadyModelName();
     if (targetName == null) {
       debugPrint('No ready model available to load.');
@@ -342,7 +394,8 @@ class LlmService {
         _engine = null;
       }
 
-      debugPrint('Spawning LlamaEngine in background worker isolate for: ${file.path}');
+      final optimalThreads = Platform.numberOfProcessors >= 8 ? 6 : 4;
+      debugPrint('Spawning LlamaEngine in background worker isolate ($optimalThreads threads) for: ${file.path}');
       final engine = await LlamaEngine.spawn(
         libraryPath: Platform.isAndroid ? 'libllama.so' : null,
         modelParams: ModelParams(
@@ -350,12 +403,12 @@ class LlmService {
           gpuLayers: 0, // CPU inference on Android
           useMmap: true, // Memory-map to avoid OOM
         ),
-        contextParams: const ContextParams(
+        contextParams: ContextParams(
           nCtx: 2048,
           nBatch: 512,
           nUbatch: 512,
-          nThreads: 4,
-          nThreadsBatch: 4,
+          nThreads: optimalThreads,
+          nThreadsBatch: optimalThreads,
         ),
       );
 
@@ -377,12 +430,89 @@ class LlmService {
     _currentMode = mode;
   }
 
-  /// FIX ROOT CAUSE 9: Strips reasoning scratchpads (`<think>...</think>`) from model outputs
-  static String stripThinkingTags(String text) {
-    if (!text.contains('<think>')) return text;
-    var cleaned = text.replaceAll(RegExp(r'<think>[\s\S]*?</think>', caseSensitive: false), '');
-    cleaned = cleaned.replaceAll(RegExp(r'<think>[\s\S]*$', caseSensitive: false), '');
+  static LlmMode _modeForModelPath(String modelPath) {
+    final lower = modelPath.toLowerCase();
+    if (lower.contains('gemma')) return LlmMode.gemmaGguf;
+    if (lower.contains('qwen')) return LlmMode.qwenGguf;
+    if (lower.contains('llama')) return LlmMode.llamaGguf;
+    return LlmMode.gemmaGguf;
+  }
+
+  static const List<String> _knownSpecialTokens = [
+    '<|channel>',
+    '<channel|>',
+    '<|turn>',
+    '<turn|>',
+    '<start_of_turn>',
+    '<end_of_turn>',
+    '<|im_start|>',
+    '<|im_end|>',
+    '<|eot_id|>',
+    '<|start_header_id|>',
+    '<|end_header_id|>',
+    '<|endoftext|>',
+    '<think>',
+    '</think>',
+    '<bos>',
+    '<eos>',
+  ];
+
+  static String _stripTrailingPartialSpecialToken(String text) {
+    final idx = text.lastIndexOf('<');
+    if (idx == -1 || text.length - idx > 22) return text;
+    final tail = text.substring(idx).toLowerCase();
+    final maybePrefix = (tail.startsWith('<|') || tail.startsWith('</') || tail.length >= 3) &&
+        _knownSpecialTokens.any((tok) => tok.startsWith(tail));
+    return maybePrefix ? text.substring(0, idx) : text;
+  }
+
+  /// Strips reasoning scratchpads (`<|channel>thought...<channel|>`, `<think>...</think>`)
+  /// and model turn control delimiters BEFORE math typography formatting runs.
+  static String sanitizeModelOutput(String raw, {bool isStreaming = false}) {
+    if (raw.isEmpty) return '';
+    var cleaned = raw;
+    cleaned = cleaned.replaceAll(
+      RegExp(r'<\|channel>\s*thought[\s\S]*?<channel\|>', caseSensitive: false),
+      '',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'<\|channel>\s*thought[\s\S]*$', caseSensitive: false),
+      '',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'<think>[\s\S]*?</think>', caseSensitive: false),
+      '',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'<think>[\s\S]*$', caseSensitive: false),
+      '',
+    );
+    cleaned = cleaned
+        .replaceAll(RegExp(r'<\|turn>\s*(?:system|user|model)?', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<turn\|>', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<start_of_turn>\s*(?:system|user|model)?', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<end_of_turn>', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<\|im_start\|>\s*(?:system|user|model|assistant)?', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<\|im_end\|>', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<\|eot_id\|>', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<\|start_header_id\|>\s*(?:system|user|assistant)?', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<\|end_header_id\|>', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<\|endoftext\|>', caseSensitive: false), '')
+        .replaceAll('<bos>', '')
+        .replaceAll('<eos>', '');
+    if (isStreaming) {
+      cleaned = _stripTrailingPartialSpecialToken(cleaned);
+    }
+    cleaned = cleaned.replaceAll(
+      RegExp(r'^\s*(?:model|assistant)\s*(?:\r?\n|$)', multiLine: true),
+      '',
+    );
     return cleaned.trim();
+  }
+
+  /// FIX ROOT CAUSE 9: Strips reasoning scratchpads and leaked chat delimiters from model outputs
+  static String stripThinkingTags(String text) {
+    return sanitizeModelOutput(text);
   }
 
   /// Generates a tutor response adhering to the B.Tech Professor System Prompt.
@@ -784,26 +914,28 @@ class LlmService {
   }) async {
     _stopRequested = false;
 
-    // 1. OFFLINE DOWNLOADED GGUF MODEL (HIGHEST PRIORITY):
-    // If user has downloaded Qwen 2.5 or Llama 3.2, use it smoothly on-device!
-    final readyModel = await getReadyModelName();
-    final bool isGgufSelected = _currentMode == LlmMode.gemmaGguf ||
-        _currentMode == LlmMode.qwenGguf ||
-        _currentMode == LlmMode.llamaGguf;
-
+    // 1. OFFLINE DOWNLOADED GGUF MODEL (HIGHEST PRIORITY unless user explicitly picked Built-in Offline):
+    final bool allowGguf = !(_hasExplicitMode && _currentMode == LlmMode.builtinHinglish);
     String? targetModelToUse;
-    if (isGgufSelected) {
-      final selectedModelName = _currentMode == LlmMode.gemmaGguf
-          ? AppConstants.gemmaModelName
-          : (_currentMode == LlmMode.qwenGguf
-              ? AppConstants.qwenModelName
-              : AppConstants.llamaModelName);
-      if (await checkModelStatus(selectedModelName) == ModelStatus.ready) {
-        targetModelToUse = selectedModelName;
+    if (allowGguf) {
+      final readyModel = await getReadyModelName();
+      final bool isGgufSelected = _currentMode == LlmMode.gemmaGguf ||
+          _currentMode == LlmMode.qwenGguf ||
+          _currentMode == LlmMode.llamaGguf;
+
+      if (isGgufSelected) {
+        final selectedModelName = _currentMode == LlmMode.gemmaGguf
+            ? AppConstants.gemmaModelName
+            : (_currentMode == LlmMode.qwenGguf
+                ? AppConstants.qwenModelName
+                : AppConstants.llamaModelName);
+        if (await checkModelStatus(selectedModelName) == ModelStatus.ready) {
+          targetModelToUse = selectedModelName;
+        }
       }
+      // If selected model is not ready, check if any downloaded model is ready
+      targetModelToUse ??= readyModel;
     }
-    // If selected model is not ready, check if any downloaded model is ready
-    targetModelToUse ??= readyModel;
 
     if (targetModelToUse != null) {
       final file = await getDownloadedModelFile(targetModelToUse);
@@ -814,7 +946,7 @@ class LlmService {
               : (targetModelToUse.contains('Qwen')
                   ? 'Qwen 2.5 (1.5B)'
                   : 'Llama 3.2 (1B)');
-          debugPrint('Executing on-device GGUF inference using $targetModelToUse with 384 maxTokens...');
+          debugPrint('Executing on-device GGUF inference using $targetModelToUse with 640 maxTokens...');
           final rawText = await _runGgufInference(
             file.path,
             userPrompt,
@@ -884,14 +1016,14 @@ class LlmService {
 
     // Stream character-to-character in real time via onProgress callback
     if (onProgress != null) {
-      final chunkSize = 3;
+      const chunkSize = 5;
       final buffer = StringBuffer();
       for (int i = 0; i < fallbackText.length; i += chunkSize) {
         if (_stopRequested) break;
         final end = (i + chunkSize < fallbackText.length) ? i + chunkSize : fallbackText.length;
         buffer.write(fallbackText.substring(i, end));
         onProgress(buffer.toString(), 'Prof. AI (Offline Engine)');
-        await Future.delayed(const Duration(milliseconds: 12));
+        await Future.delayed(const Duration(milliseconds: 8));
       }
     }
 
@@ -1049,12 +1181,13 @@ class LlmService {
     }
 
     final isGemma = modelPath.toLowerCase().contains('gemma');
+    final effectiveMode = _modeForModelPath(modelPath);
     final fullPrompt = PromptBuilder.buildPrompt(
       systemPrompt: fullSystemPrompt,
       attachments: attachments,
       conversationHistory: conversationHistory,
       userQuery: prompt,
-      mode: _currentMode,
+      mode: effectiveMode,
       isGemma4: isGemma,
     );
 
@@ -1066,31 +1199,40 @@ class LlmService {
     final stopwatch = Stopwatch()..start();
     int lastProgressMs = 0;
 
-    String cleanDisplay(String raw) {
-      return formatMathTypography(stripThinkingTags(raw))
-          .replaceAll('<start_of_turn>', '')
-          .replaceAll('<end_of_turn>', '')
-          .replaceAll('<turn|>', '')
-          .replaceAll('<|turn>', '')
-          .replaceAll('<|im_start|>', '')
-          .replaceAll('<|im_end|>', '')
-          .replaceAll('<|eot_id|>', '')
-          .replaceAll('<|start_header_id|>', '')
-          .replaceAll('<|end_header_id|>', '')
-          .replaceAll(RegExp(r'^model\s*', multiLine: true), '')
-          .trim();
+    String cleanDisplay(String raw, {bool isStreaming = false}) {
+      final sanitized = sanitizeModelOutput(raw, isStreaming: isStreaming);
+      if (sanitized.isEmpty) return '';
+      return formatMathTypography(sanitized);
     }
 
-    void notifyProgressThrottled({bool force = false}) {
+    void notifyProgressThrottled({bool force = false, bool isStreaming = true}) {
       if (onProgress == null) return;
       final now = stopwatch.elapsedMilliseconds;
-      if (force || now - lastProgressMs >= 20) {
+      if (force || now - lastProgressMs >= 30) {
         lastProgressMs = now;
-        final display = cleanDisplay(buffer.toString());
+        final display = cleanDisplay(buffer.toString(), isStreaming: isStreaming);
         if (display.isNotEmpty) {
           onProgress(display, engineName);
         }
       }
+    }
+
+    const stopMarkers = [
+      '<turn|>',
+      '<end_of_turn>',
+      '<|im_end|>',
+      '<|eot_id|>',
+      '<|endoftext|>',
+      '<eos>',
+      '<|turn>user',
+      '<start_of_turn>user',
+    ];
+
+    bool containsStopSequence(String text) {
+      for (final m in stopMarkers) {
+        if (text.contains(m)) return true;
+      }
+      return false;
     }
 
     try {
@@ -1102,7 +1244,7 @@ class LlmService {
           topP: 0.85,
           repeatPenalty: 1.15,
         ),
-        maxTokens: 384,
+        maxTokens: 640,
       )) {
         if (_stopRequested) {
           debugPrint('GGUF on-device generation interrupted on student request.');
@@ -1110,25 +1252,27 @@ class LlmService {
         }
         if (event is TokenEvent) {
           final text = event.text;
-          if (text.contains('<end_of_turn>') ||
-              text.contains('<|im_end|>') ||
-              text.contains('<|eot_id|>') ||
-              text.contains('<|endoftext|>') ||
-              text.contains('<turn|>')) {
+          if (containsStopSequence(text)) {
             debugPrint('Hit canonical end-of-turn token, stopping generation.');
             break;
           }
           buffer.write(text);
+          final cum = buffer.toString();
+          final tail = cum.length > 48 ? cum.substring(cum.length - 48) : cum;
+          if (containsStopSequence(tail)) {
+            debugPrint('Detected end-of-turn sequence across chunk boundary, stopping.');
+            break;
+          }
           final isPunctuationBreak = text.endsWith('\n') || text.endsWith('. ') || text.endsWith('! ');
-          notifyProgressThrottled(force: isPunctuationBreak && (stopwatch.elapsedMilliseconds - lastProgressMs >= 10));
+          notifyProgressThrottled(force: isPunctuationBreak && (stopwatch.elapsedMilliseconds - lastProgressMs >= 15));
         } else if (event is DoneEvent) {
-          if (event.trailingText.isNotEmpty) {
+          if (event.trailingText.isNotEmpty && !containsStopSequence(event.trailingText)) {
             buffer.write(event.trailingText);
           }
-          notifyProgressThrottled(force: true);
+          notifyProgressThrottled(force: true, isStreaming: false);
         }
       }
-      notifyProgressThrottled(force: true);
+      notifyProgressThrottled(force: true, isStreaming: false);
     } finally {
       try {
         await session.clear();
@@ -1141,19 +1285,7 @@ class LlmService {
       }
     }
 
-    String result = stripThinkingTags(buffer.toString()).trim();
-    result = result
-        .replaceAll('<|im_end|>', '')
-        .replaceAll('<|endoftext|>', '')
-        .replaceAll('<|eot_id|>', '')
-        .replaceAll('<|start_header_id|>', '')
-        .replaceAll('<|end_header_id|>', '')
-        .replaceAll('<start_of_turn>', '')
-        .replaceAll('<end_of_turn>', '')
-        .replaceAll('<turn|>', '')
-        .replaceAll('<|turn>', '')
-        .replaceAll(RegExp(r'^model\s*', multiLine: true), '')
-        .trim();
+    String result = sanitizeModelOutput(buffer.toString());
 
       // Safeguard: Check if small quantized model hallucinated treating u as a constant (∂u/∂x = 0) or produced flawed derivation
       final hasMathHallucination = isImplicitPartial && (
@@ -1971,6 +2103,11 @@ STUDENT QUERY: "$query"''';
         lower.contains('er model') ||
         lower.contains('entity relationship') ||
         lower.contains('relational model') ||
+        lower.contains('box model') ||
+        lower.contains('data model') ||
+        lower.contains('network model') ||
+        lower.contains('color model') ||
+        lower.contains('rgb model') ||
         lower.contains('markov') ||
         lower.contains('regression model') ||
         lower.contains('client server');
@@ -2004,7 +2141,6 @@ STUDENT QUERY: "$query"''';
         // AI model questions ("which ai model you are gemma 4??", "are you gemma 4", etc.)
         lower.contains('which ai model') ||
         lower.contains('which model') ||
-        lower.contains('what model') ||
         lower.contains('what ai model') ||
         lower.contains('what ai are you') ||
         lower.contains('model you are') ||
@@ -2013,11 +2149,9 @@ STUDENT QUERY: "$query"''';
         lower.contains('are you gemma 4') ||
         lower.contains('gemma 4') ||
         lower.contains('gemma4') ||
-        lower.contains('gemma') ||
         lower.contains('are you llama') ||
         lower.contains('are you qwen') ||
         lower.contains('are you chatgpt') ||
-        lower.contains('are you ai') ||
         lower.contains('kaunsa model') ||
         lower.contains('kaun sa model') ||
         lower.contains('kon sa model') ||
@@ -2025,19 +2159,13 @@ STUDENT QUERY: "$query"''';
         lower.contains('model kaunsa') ||
         lower.contains('model kon sa') ||
         lower.contains('which engine') ||
-        // General model inquiry directed at the AI
-        (lower.contains('model') && (
+        // General AI model inquiry directed at the assistant
+        ((lower.contains('ai model') || lower.contains('llm')) && (
             lower.contains('which') ||
             lower.contains('what') ||
             lower.contains('are you') ||
             lower.contains('you are') ||
-            lower.contains('your') ||
-            lower.contains('name') ||
-            lower.contains('kon') ||
-            lower.contains('kaun') ||
-            lower.contains('kya') ||
-            lower.contains('tell') ||
-            lower.contains('batao')
+            lower.contains('your')
         ))
     );
 
@@ -2917,6 +3045,31 @@ STUDENT QUERY: "$query"''';
             '```\n\n'
             '### 🎓 Java Exam Hack:\n'
             'Java file name class ke naam se match karni chahiye (`Solution.java`). Memory safe handling ke liye try-with-resources zaroor use karein!';
+      } else if (lower.contains('struct')) {
+        return 'Bilkul! C language mein **`struct` (Structure)** ek user-defined data type hai jo alag-alag data types (jaise `int`, `char[]`, `float`) ko ek single record mein group karta hai:\n\n'
+            '### 💻 Complete C `struct` Array Example:\n'
+            '```c\n'
+            '#include <stdio.h>\n\n'
+            'struct Student {\n'
+            '    int roll;\n'
+            '    char name[20];\n'
+            '    float marks;\n'
+            '};\n\n'
+            'int main() {\n'
+            '    struct Student s[2];\n'
+            '    for (int i = 0; i < 2; i++) {\n'
+            '        scanf("%d %19s %f", &s[i].roll, s[i].name, &s[i].marks);\n'
+            '    }\n'
+            '    printf("%-10s %-15s %s\\n", "Roll No", "Name", "Marks");\n'
+            '    for (int i = 0; i < 2; i++) {\n'
+            '        printf("%-10d %-15s %.2f\\n", s[i].roll, s[i].name, s[i].marks);\n'
+            '    }\n'
+            '    return 0;\n'
+            '}\n'
+            '```\n\n'
+            '### 🎓 Key Rules:\n'
+            '- Dot operator (`.`) se member access karte hain: `s[i].roll`, `s[i].name`.\n'
+            '- `s[i].name` array khud pointer hota hai isliye `scanf` mein `&` nahi lagate, jabki `int` aur `float` mein `&` lagate hain.';
       } else {
         final cleanTitle = query.split('\n').first.replaceAll('"', '').trim();
         final displayTitle = cleanTitle.length > 50 ? '${cleanTitle.substring(0, 50)}...' : cleanTitle;

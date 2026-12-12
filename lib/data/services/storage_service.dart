@@ -279,6 +279,10 @@ class StorageService {
     await _prefs?.setString(AppConstants.keyVoiceLanguage, lang);
   }
 
+  bool hasExplicitLlmMode() {
+    return _prefs?.containsKey('key_selected_llm_mode') ?? false;
+  }
+
   String getSelectedLlmMode() {
     return _prefs?.getString('key_selected_llm_mode') ?? 'builtinHinglish';
   }
@@ -376,7 +380,8 @@ class StorageService {
     final significantWords = lowerQuery
         .split(RegExp(r'\s+'))
         .map((w) => w.replaceAll(RegExp(r'[^\w\-]'), ''))
-        .where((w) => w.length >= 3 && !stopWords.contains(w))
+        .where((w) => w.length >= 4 && !stopWords.contains(w))
+        .toSet()
         .toList();
 
     if (significantWords.isEmpty) return [];
@@ -387,15 +392,15 @@ class StorageService {
       final lowerContent = doc.extractedText.toLowerCase();
       int matchCount = 0;
       for (final word in significantWords) {
-        if (lowerContent.contains(word)) {
-          matchCount += (word.length >= 5 || RegExp(r'[0-9]').hasMatch(word)) ? 2 : 1;
+        if (RegExp(r'\b' + RegExp.escape(word) + r'\b').hasMatch(lowerContent)) {
+          matchCount++;
         }
       }
-      // In current chapter, even 1 specific keyword (e.g. "2n2222", "pir", "sensor") matches!
-      // For cross-chapter, require score >= 2.
-      if (isCurrentChapter && matchCount >= 1) {
-        scored[doc] = matchCount + 5; // Boost current chapter relevance
-      } else if (matchCount >= 2) {
+      // Require at least 2 distinct whole-word domain hits so ordinary unrelated queries
+      // never accidentally attach old PDFs/notes.
+      if (isCurrentChapter && matchCount >= 2) {
+        scored[doc] = matchCount + 5;
+      } else if (matchCount >= 3) {
         scored[doc] = matchCount;
       }
     }

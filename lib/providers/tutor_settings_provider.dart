@@ -44,6 +44,7 @@ class TutorSettingsProvider extends ChangeNotifier {
     } else {
       _selectedLlmMode = LlmMode.builtinHinglish;
     }
+    _llmService.setHasExplicitMode(_storageService.hasExplicitLlmMode());
     _llmService.setMode(_selectedLlmMode);
     _llmService.setActiveGgufModelName(_storageService.getActiveGgufModelName());
     _llmService.setUseOnlineData(_useOnlineData);
@@ -88,6 +89,7 @@ class TutorSettingsProvider extends ChangeNotifier {
 
   Future<void> setLlmMode(LlmMode mode) async {
     _selectedLlmMode = mode;
+    _llmService.setHasExplicitMode(true);
     _llmService.setMode(mode);
     String modeStr = 'builtinHinglish';
     if (mode == LlmMode.gemmaGguf) modeStr = 'gemmaGguf';

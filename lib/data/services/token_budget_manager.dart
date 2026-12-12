@@ -9,8 +9,12 @@ class TokenBudgetManager {
   /// Default model context window limit (2048 for fast on-device inference on mobile)
   static const int defaultContextWindow = 2048;
 
-  /// Default reserved tokens for model completion (512 tokens guarantees fast responses)
-  static const int defaultReservedGenerationTokens = 512;
+  /// Default reserved tokens for model completion (640 prevents half-output cutoffs)
+  static const int defaultReservedGenerationTokens = 640;
+
+  /// Hard ceiling on conversation history tokens so prompt prefill stays fast (<2s)
+  /// and old turns never distract 1B-2B models onto unrelated topics.
+  static const int maxHistoryTokens = 320;
 
   /// Maximum tokens dedicated to retrieved document attachment chunks
   static const int maxAttachmentTokens = 600;
@@ -36,44 +40,62 @@ class TokenBudgetManager {
     final fixedTokens = systemTokens + queryTokens + attachmentTokens;
 
     final available = promptBudget - fixedTokens;
-    // Keep at least 400 tokens for recent history if possible
-    return available > 0 ? available : 400;
+    if (available <= 0) return 0;
+    return available < maxHistoryTokens ? available : maxHistoryTokens;
   }
 
   /// Prunes [history] from oldest to newest so total history tokens stay strictly
-  /// within [maxTokens], preserving chronological order and valid turn pairs.
+  /// within [maxTokens], enforcing alternating user->assistant order.
   static List<Map<String, String>> pruneHistory({
     required List<Map<String, String>> history,
     required int maxTokens,
   }) {
-    if (history.isEmpty) return [];
+    if (history.isEmpty || maxTokens <= 0) return [];
 
+    // Keep at most the last 4 clean turns (2 recent Q&A pairs)
+    final recent = history.length > 4 ? history.sublist(history.length - 4) : history;
     final result = <Map<String, String>>[];
     int accumulatedTokens = 0;
 
     // Walk backwards from most recent message towards older messages
-    for (int i = history.length - 1; i >= 0; i--) {
-      final turn = history[i];
-      final content = turn['content'] ?? '';
-      if (content.trim().isEmpty) continue;
+    for (int i = recent.length - 1; i >= 0; i--) {
+      final turn = recent[i];
+      final rawContent = (turn['content'] ?? '').trim();
+      if (rawContent.isEmpty) continue;
+
+      // Trim overly long assistant turns in history to keep focus & speed high
+      final content = (turn['role'] == 'assistant' && rawContent.length > 360)
+          ? '${rawContent.substring(0, 360)}...'
+          : rawContent;
 
       final turnTokens = estimateTokens(content);
       if (accumulatedTokens + turnTokens <= maxTokens || result.isEmpty) {
-        result.add(turn);
+        result.add({'role': turn['role'] ?? 'user', 'content': content});
         accumulatedTokens += turnTokens;
       } else {
-        break; // Budget exhausted
+        break;
       }
     }
 
     // Reverse back to chronological order (oldest to newest)
     final chronological = result.reversed.toList();
 
-    // Ensure history starts cleanly on a user message if an assistant message is first
-    if (chronological.isNotEmpty && chronological.first['role'] == 'assistant') {
+    // Ensure history starts cleanly on a user message
+    while (chronological.isNotEmpty && chronological.first['role'] == 'assistant') {
       chronological.removeAt(0);
     }
 
-    return chronological;
+    // Ensure history alternates user/assistant and ends on assistant (before new user query)
+    final cleaned = <Map<String, String>>[];
+    for (final turn in chronological) {
+      if (cleaned.isEmpty || cleaned.last['role'] != turn['role']) {
+        cleaned.add(turn);
+      }
+    }
+    if (cleaned.isNotEmpty && cleaned.last['role'] == 'user') {
+      cleaned.removeLast();
+    }
+
+    return cleaned;
   }
 }

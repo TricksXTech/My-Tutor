@@ -146,29 +146,55 @@ class PromptBuilder {
   }) {
     final buffer = StringBuffer();
 
-    final header = StringBuffer();
-    header.writeln(systemPrompt.trim());
+    final systemBody = StringBuffer()..writeln(systemPrompt.trim());
     if (attachmentBlock != null && attachmentBlock.isNotEmpty) {
-      header.writeln('\n$attachmentBlock');
+      systemBody.writeln('\n$attachmentBlock');
     }
 
+    if (isGemma4) {
+      // Official Google Gemma 4 Canonical Chat Template:
+      // <bos><|turn>system\n...<turn|>\n<|turn>user\n...<turn|>\n<|turn>model\n
+      // Keeping <|think|> omitted ensures fast, direct answers without hidden thinking lag.
+      buffer.write('<bos>');
+      buffer.writeln('<|turn>system');
+      buffer.writeln(systemBody.toString().trim());
+      buffer.writeln('<turn|>');
+
+      for (final turn in history) {
+        final role = turn['role'] == 'assistant' ? 'model' : 'user';
+        final content = _cleanHistoryContent(turn['content']);
+        if (content.isNotEmpty) {
+          buffer.writeln('<|turn>$role');
+          buffer.writeln(content);
+          buffer.writeln('<turn|>');
+        }
+      }
+
+      buffer.writeln('<|turn>user');
+      buffer.writeln(userQuery.trim());
+      buffer.writeln('<turn|>');
+      buffer.write('<|turn>model\n');
+      return buffer.toString();
+    }
+
+    // Legacy Gemma 2 / 3 fallback format (<start_of_turn> / <end_of_turn>)
+    buffer.write('<bos>');
     if (history.isEmpty) {
       buffer.writeln('<start_of_turn>user');
-      buffer.writeln(header.toString().trim());
+      buffer.writeln(systemBody.toString().trim());
       buffer.writeln('\n${userQuery.trim()}<end_of_turn>');
       buffer.write('<start_of_turn>model\n');
       return buffer.toString();
     }
 
     bool systemInjected = false;
-    for (int i = 0; i < history.length; i++) {
-      final turn = history[i];
+    for (final turn in history) {
       final role = turn['role'] == 'assistant' ? 'model' : 'user';
-      final content = turn['content']?.trim();
-      if (content != null && content.isNotEmpty) {
+      final content = _cleanHistoryContent(turn['content']);
+      if (content.isNotEmpty) {
         buffer.writeln('<start_of_turn>$role');
         if (!systemInjected && role == 'user') {
-          buffer.writeln(header.toString().trim());
+          buffer.writeln(systemBody.toString().trim());
           buffer.writeln('');
           systemInjected = true;
         }
@@ -179,7 +205,7 @@ class PromptBuilder {
 
     buffer.writeln('<start_of_turn>user');
     if (!systemInjected) {
-      buffer.writeln(header.toString().trim());
+      buffer.writeln(systemBody.toString().trim());
       buffer.writeln('');
     }
     buffer.writeln(userQuery.trim());
@@ -187,6 +213,18 @@ class PromptBuilder {
     buffer.write('<start_of_turn>model\n');
 
     return buffer.toString();
+  }
+
+  static String _cleanHistoryContent(String? raw) {
+    if (raw == null) return '';
+    return raw
+        .replaceAll(RegExp(r'<\|channel>thought[\s\S]*?(?:<channel\|>|$)', caseSensitive: false), '')
+        .replaceAll(RegExp(r'<think>[\s\S]*?(?:</think>|$)', caseSensitive: false), '')
+        .replaceAll(
+          RegExp(r'<(?:bos|eos|turn\|>|\|turn>(?:system|user|model)?|\|channel>|channel\|>|start_of_turn|end_of_turn|end₀fₜurn|start₀fₜurn|\|im_start\||\|im_end\||\|eot_id\||\|start_header_id\||\|end_header_id\||\|endoftext\||\|begin_of_text\|)>?'),
+          '',
+        )
+        .trim();
   }
 
   /// Qwen 2.5 ChatML format:
@@ -208,8 +246,8 @@ class PromptBuilder {
 
     for (final turn in history) {
       final role = turn['role'] == 'assistant' ? 'assistant' : 'user';
-      final content = turn['content']?.trim();
-      if (content != null && content.isNotEmpty) {
+      final content = _cleanHistoryContent(turn['content']);
+      if (content.isNotEmpty) {
         buffer.writeln('<|im_start|>$role');
         buffer.writeln(content);
         buffer.writeln('<|im_end|>');
@@ -244,8 +282,8 @@ class PromptBuilder {
 
     for (final turn in history) {
       final role = turn['role'] == 'assistant' ? 'assistant' : 'user';
-      final content = turn['content']?.trim();
-      if (content != null && content.isNotEmpty) {
+      final content = _cleanHistoryContent(turn['content']);
+      if (content.isNotEmpty) {
         buffer.write('<|start_header_id|>$role<|end_header_id|>\n\n');
         buffer.write(content);
         buffer.write('<|eot_id|>');
@@ -281,7 +319,10 @@ class PromptBuilder {
       buffer.writeln('\n=== CONVERSATION HISTORY ===');
       for (final turn in history) {
         final role = turn['role']?.toUpperCase() ?? 'USER';
-        buffer.writeln('$role: ${turn['content']}');
+        final content = _cleanHistoryContent(turn['content']);
+        if (content.isNotEmpty) {
+          buffer.writeln('$role: $content');
+        }
       }
     }
 

@@ -74,9 +74,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
       onComplete: () async {
         await _checkAllModelStatus();
         if (mounted) {
+          final settings = context.read<TutorSettingsProvider>();
+          await settings.setActiveGgufModelName(modelName);
+          if (modelName == AppConstants.gemmaModelName) {
+            await settings.setLlmMode(LlmMode.gemmaGguf);
+          } else if (modelName == AppConstants.qwenModelName) {
+            await settings.setLlmMode(LlmMode.qwenGguf);
+          } else if (modelName == AppConstants.llamaModelName) {
+            await settings.setLlmMode(LlmMode.llamaGguf);
+          }
+          if (!mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('$modelName installed and ready for on-device inference!'),
+              content: Text('$modelName installed and activated for on-device inference!'),
               backgroundColor: AppColors.success,
             ),
           );
@@ -356,7 +366,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     _buildActiveRadioOption(
                       title: 'Gemma 4 (2B Parameter)',
                       subtitle: 'Google Gemma • Primary Model',
-                      isSelected: settings.activeGgufModelName == AppConstants.gemmaModelName,
+                      isSelected: settings.selectedLlmMode == LlmMode.gemmaGguf ||
+                          (settings.selectedLlmMode != LlmMode.builtinHinglish &&
+                              settings.activeGgufModelName == AppConstants.gemmaModelName),
                       onTap: () {
                         settings.setActiveGgufModelName(AppConstants.gemmaModelName);
                         settings.setLlmMode(LlmMode.gemmaGguf);
@@ -366,7 +378,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     _buildActiveRadioOption(
                       title: 'Qwen 2.5 (1.5B Parameter)',
                       subtitle: 'Alibaba Qwen • Strong Reasoning & Code',
-                      isSelected: settings.activeGgufModelName == AppConstants.qwenModelName,
+                      isSelected: settings.selectedLlmMode == LlmMode.qwenGguf ||
+                          (settings.selectedLlmMode != LlmMode.builtinHinglish &&
+                              settings.activeGgufModelName == AppConstants.qwenModelName),
                       onTap: () {
                         settings.setActiveGgufModelName(AppConstants.qwenModelName);
                         settings.setLlmMode(LlmMode.qwenGguf);
@@ -376,7 +390,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     _buildActiveRadioOption(
                       title: 'Llama 3.2 (1B Parameter)',
                       subtitle: 'Meta Llama • Compact High-Speed Model',
-                      isSelected: settings.activeGgufModelName == AppConstants.llamaModelName,
+                      isSelected: settings.selectedLlmMode == LlmMode.llamaGguf ||
+                          (settings.selectedLlmMode != LlmMode.builtinHinglish &&
+                              settings.activeGgufModelName == AppConstants.llamaModelName),
                       onTap: () {
                         settings.setActiveGgufModelName(AppConstants.llamaModelName);
                         settings.setLlmMode(LlmMode.llamaGguf);
@@ -417,8 +433,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 : (_gemmaStatus == ModelStatus.downloading
                     ? AppColors.accentYellow
                     : AppColors.textMuted),
-            isSelected: settings.selectedLlmMode == LlmMode.gemmaGguf ||
-                (settings.activeGgufModelName == AppConstants.gemmaModelName && _gemmaStatus == ModelStatus.ready),
+            isSelected: settings.selectedLlmMode == LlmMode.gemmaGguf,
             onSelect: () {
               settings.setActiveGgufModelName(AppConstants.gemmaModelName);
               settings.setLlmMode(LlmMode.gemmaGguf);
@@ -445,8 +460,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 : (_qwenStatus == ModelStatus.downloading
                     ? AppColors.accentYellow
                     : AppColors.textMuted),
-            isSelected: settings.selectedLlmMode == LlmMode.qwenGguf ||
-                (settings.activeGgufModelName == AppConstants.qwenModelName && _qwenStatus == ModelStatus.ready),
+            isSelected: settings.selectedLlmMode == LlmMode.qwenGguf,
             onSelect: () {
               settings.setActiveGgufModelName(AppConstants.qwenModelName);
               settings.setLlmMode(LlmMode.qwenGguf);
@@ -473,8 +487,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 : (_llamaStatus == ModelStatus.downloading
                     ? AppColors.accentYellow
                     : AppColors.textMuted),
-            isSelected: settings.selectedLlmMode == LlmMode.llamaGguf ||
-                (settings.activeGgufModelName == AppConstants.llamaModelName && _llamaStatus == ModelStatus.ready),
+            isSelected: settings.selectedLlmMode == LlmMode.llamaGguf,
             onSelect: () {
               settings.setActiveGgufModelName(AppConstants.llamaModelName);
               settings.setLlmMode(LlmMode.llamaGguf);
